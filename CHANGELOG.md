@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- **A relayed stream that ends before `message_stop` now leaves a line in the log.** `streamResponse` closed a cut-short SSE body (upstream EOF with no `message_stop`, or an upstream error) with no record, so a request cut mid-body left no trace in the proxy log. It now writes one line, `[<ISO time>] [cache-fix] stream ended before message_stop: request-id=<id> bytes=<n> cause=<EOF | error code>`, and still rethrows so the caller's destroy path is unchanged. A stream that ends in `message_stop` logs nothing.
+
 - **A refused fd-3 handover no longer makes the proxy claim it handed the socket on.** `inheritedSocket` was computed from "handover was attempted", not "handover succeeded", so a proxy that was refused fd 3 and fell back to binding its own port still advertised an inherited socket. On `SIGTERM` it then spawned a successor pointed at the same unservable descriptor and exited `75` — telling the supervisor a successor holds the socket — while the port it actually served was released with nobody on it. Exits `0` now, spawns nothing, and leaves no orphan.
 
 - **A dead log reader no longer kills the supervisor or the relay.** The proxy gained an EPIPE swallower after a measured 27-minute outage; the launcher's holder and the gap relay share the same pipe and never got one, so the same killed reader took down the process whose whole job is to put the proxy back. Both now install stream `'error'` listeners, as does the proxy in reverse mode, where its own guard had been attached only when forward mode was active. The interactive wrapper deliberately keeps the old behaviour — a foreground producer whose consumer dies should end.

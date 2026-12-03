@@ -9,11 +9,14 @@ export function createTelemetryRecord() {
     cacheRead: 0,
     cacheCreation: 0,
     stopReason: null,
+    messageStop: false,
   };
 }
 
 function extractTelemetry(event, telemetry) {
-  if (event.type === "message_start" && event.message) {
+  if (event.type === "message_stop") {
+    telemetry.messageStop = true;
+  } else if (event.type === "message_start" && event.message) {
     const msg = event.message;
     telemetry.model = msg.model || null;
     if (msg.usage) {
@@ -83,26 +86,41 @@ async function processLine(line, clientRes, telemetry, extSnapshot, meta, respon
 
 export async function streamResponse(upstreamRes, clientRes, telemetry, extSnapshot, meta, responseHeaders) {
   let buffer = "";
+  let bytes = 0;
+  let cause = "EOF";
 
-  for await (const chunk of upstreamRes) {
-    const text = chunk.toString();
-    buffer += text;
+  try {
+    for await (const chunk of upstreamRes) {
+      bytes += Buffer.byteLength(chunk);
+      const text = chunk.toString();
+      buffer += text;
 
-    const lines = buffer.split("\n");
-    buffer = lines.pop();
+      const lines = buffer.split("\n");
+      buffer = lines.pop();
 
-    for (const line of lines) {
-      if (line === "") {
-        const ok = clientRes.write("\n");
-        if (!ok) await new Promise((r) => clientRes.once("drain", r));
-      } else {
-        await processLine(line, clientRes, telemetry, extSnapshot, meta, responseHeaders);
+      for (const line of lines) {
+        if (line === "") {
+          const ok = clientRes.write("\n");
+          if (!ok) await new Promise((r) => clientRes.once("drain", r));
+        } else {
+          await processLine(line, clientRes, telemetry, extSnapshot, meta, responseHeaders);
+        }
       }
     }
-  }
 
-  if (buffer.length > 0) {
-    await processLine(buffer, clientRes, telemetry, extSnapshot, meta, responseHeaders);
+    if (buffer.length > 0) {
+      await processLine(buffer, clientRes, telemetry, extSnapshot, meta, responseHeaders);
+    }
+  } catch (err) {
+    cause = err.code || err.name || "error";
+    throw err;
+  } finally {
+    if (!telemetry.messageStop) {
+      process.stderr.write(
+        `[${new Date().toISOString()}] [cache-fix] stream ended before message_stop: ` +
+          `request-id=${responseHeaders?.["request-id"] ?? "-"} bytes=${bytes} cause=${cause}\n`,
+      );
+    }
   }
 
   clientRes.end();
