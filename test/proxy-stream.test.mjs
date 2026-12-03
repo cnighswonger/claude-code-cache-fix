@@ -28,6 +28,21 @@ function mockClientRes() {
   return { res, written: () => Buffer.concat(written).toString(), ended: () => ended };
 }
 
+async function captureStderr(fn) {
+  const orig = process.stderr.write;
+  const lines = [];
+  process.stderr.write = (s) => { lines.push(String(s)); return true; };
+  try {
+    await fn();
+  } finally {
+    process.stderr.write = orig;
+  }
+  return lines;
+}
+
+const CUT = (id, bytes, cause) =>
+  new RegExp(`^\\[\\d{4}-\\d\\d-\\d\\dT[\\d:.]+Z\\] \\[cache-fix\\] stream ended before message_stop: request-id=${id} bytes=${bytes} cause=${cause}\\n$`);
+
 describe("stream.mjs", () => {
   it("extracts telemetry from message_start", async () => {
     const telemetry = createTelemetryRecord();
@@ -121,5 +136,68 @@ describe("stream.mjs", () => {
     };
     await streamResponse(upstream, res, telemetry);
     assert.ok(drainCalled);
+  });
+
+  it("logs one line when upstream ends without message_stop", async () => {
+    const chunks = sseChunks([
+      { type: "message_start", message: { model: "test", usage: { input_tokens: 1 } } },
+      { type: "content_block_delta", delta: { type: "text_delta", text: "h\u00e9llo" } },
+    ]);
+    const bytes = chunks.reduce((n, c) => n + Buffer.byteLength(c), 0);
+    const lines = await captureStderr(() =>
+      streamResponse(mockUpstream(chunks), mockClientRes().res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], CUT("req_abc", bytes, "EOF"));
+  });
+
+  it("logs the error code, then still rejects, when upstream errors mid-body", async () => {
+    const chunk = sseChunks([{ type: "message_start", message: { model: "test" } }])[0];
+    const upstream = Readable.from((async function* () {
+      yield Buffer.from(chunk);
+      throw Object.assign(new Error("reset"), { code: "ECONNRESET" });
+    })());
+    const lines = await captureStderr(() =>
+      assert.rejects(streamResponse(upstream, mockClientRes().res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }), { code: "ECONNRESET" }));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], CUT("req_abc", Buffer.byteLength(chunk), "ECONNRESET"));
+  });
+
+  // server.mjs destroys clientRes WITH the upstream error (its upstreamRes 'error'
+  // listener) before this catch runs; a client hang-up destroys it with none.
+  // Only the second is "client-closed".
+  for (const [name, destroyWith, cause] of [
+    ["the client hung up (destroyed with no error)", undefined, "client-closed"],
+    ["the server's error listener destroyed the client with the upstream error", Object.assign(new Error("reset"), { code: "ECONNRESET" }), "ECONNRESET"],
+  ]) {
+    it(`labels the line ${cause}, and still rejects, when ${name}`, async () => {
+      const client = mockClientRes();
+      client.res.on("error", () => {});
+      const upstream = Readable.from((async function* () {
+        client.res.destroy(destroyWith);
+        throw Object.assign(new Error("reset"), { code: "ECONNRESET" });
+      })());
+      const lines = await captureStderr(() =>
+        assert.rejects(streamResponse(upstream, client.res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }), { code: "ECONNRESET" }));
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], CUT("req_abc", 0, cause));
+    });
+  }
+
+  it("counts UTF-8 bytes, not characters, when upstream yields string chunks", async () => {
+    const chunk = sseChunks([{ type: "content_block_delta", delta: { type: "text_delta", text: "héllo" } }])[0];
+    const lines = await captureStderr(() =>
+      streamResponse(Readable.from([chunk]), mockClientRes().res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], CUT("req_abc", Buffer.byteLength(chunk), "EOF"));
+  });
+
+  it("logs nothing when the stream ends in message_stop", async () => {
+    const chunks = sseChunks([
+      { type: "message_start", message: { model: "test" } },
+      { type: "message_stop" },
+    ]);
+    const lines = await captureStderr(() =>
+      streamResponse(mockUpstream(chunks), mockClientRes().res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }));
+    assert.deepEqual(lines, []);
   });
 });
