@@ -162,22 +162,32 @@ describe("stream.mjs", () => {
     assert.match(lines[0], CUT("req_abc", Buffer.byteLength(chunk), "ECONNRESET"));
   });
 
-  it("labels the line client-closed, and still rejects, when the client left before the upstream errored", async () => {
-    const client = mockClientRes();
-    const upstream = Readable.from((async function* () {
-      client.res.destroy();
-      throw Object.assign(new Error("aborted"), { code: "ECONNRESET" });
-    })());
-    const lines = await captureStderr(() =>
-      assert.rejects(streamResponse(upstream, client.res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }), { code: "ECONNRESET" }));
-    assert.equal(lines.length, 1);
-    assert.match(lines[0], CUT("req_abc", 0, "client-closed"));
-  });
+  // server.mjs destroys clientRes WITH the upstream error (its upstreamRes 'error'
+  // listener) before this catch runs; a client hang-up destroys it with none.
+  // Only the second is "client-closed".
+  for (const [name, destroyWith, cause] of [
+    ["the client hung up (destroyed with no error)", undefined, "client-closed"],
+    ["the server's error listener destroyed the client with the upstream error", Object.assign(new Error("reset"), { code: "ECONNRESET" }), "ECONNRESET"],
+  ]) {
+    it(`labels the line ${cause}, and still rejects, when ${name}`, async () => {
+      const client = mockClientRes();
+      client.res.on("error", () => {});
+      const upstream = Readable.from((async function* () {
+        client.res.destroy(destroyWith);
+        throw Object.assign(new Error("reset"), { code: "ECONNRESET" });
+      })());
+      const lines = await captureStderr(() =>
+        assert.rejects(streamResponse(upstream, client.res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }), { code: "ECONNRESET" }));
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], CUT("req_abc", 0, cause));
+    });
+  }
 
   it("counts UTF-8 bytes, not characters, when upstream yields string chunks", async () => {
     const chunk = sseChunks([{ type: "content_block_delta", delta: { type: "text_delta", text: "héllo" } }])[0];
     const lines = await captureStderr(() =>
       streamResponse(Readable.from([chunk]), mockClientRes().res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }));
+    assert.equal(lines.length, 1);
     assert.match(lines[0], CUT("req_abc", Buffer.byteLength(chunk), "EOF"));
   });
 

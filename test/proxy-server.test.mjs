@@ -1046,4 +1046,60 @@ describe("client-abandon abort", () => {
         `which is a live session stalling on the most ordinary upstream failure`);
     } finally { restore(saved); if (h) await h.close(); }
   });
+
+  // The stream-cut log line through handleMessages. Its upstreamRes 'error'
+  // listener destroys clientRes before streamResponse's catch runs, so a real
+  // upstream error and a client hang-up both reach that catch with clientRes
+  // destroyed; the cause must still tell them apart. The client hangs up
+  // between chunks, so no write is pending on the dead socket.
+  const CHUNK = 'data: {"type":"message_start","message":{"model":"test"}}\n\n';
+  async function cutLine(upstreamCut, clientHangsUp) {
+    const saved = save();
+    const lines = [];
+    const origWrite = process.stderr.write;
+    let up, h;
+    try {
+      for (const k of ENV) delete process.env[k];
+      up = http.createServer((q, r) => {
+        q.resume();
+        r.writeHead(200, { "content-type": "text/event-stream", "request-id": "req_cut" });
+        r.write(CHUNK);
+        upstreamCut(r);
+      });
+      await new Promise((r) => up.listen(0, "127.0.0.1", r));
+      process.env.CACHE_FIX_PROXY_UPSTREAM = `http://127.0.0.1:${up.address().port}`;
+      h = await startProxy({ port: 0, watch: false });
+      process.stderr.write = (s) => { lines.push(String(s)); return true; };
+      const req = http.request({ host: "127.0.0.1", port: h.port, method: "POST", path: "/v1/messages",
+                                 headers: { "content-type": "application/json" } },
+        (res) => { res.on("error", () => {}); res.once("data", () => { if (clientHangsUp) req.destroy(); }); });
+      req.on("error", () => {});
+      req.end(JSON.stringify({ model: "x", messages: [] }));
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline && !lines.some((l) => l.includes("stream ended before message_stop"))) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      req.destroy();
+      return lines.filter((l) => l.includes("stream ended before message_stop"));
+    } finally {
+      process.stderr.write = origWrite;
+      restore(saved);
+      if (h) await h.close();
+      if (up) { up.closeAllConnections(); up.close(); }
+    }
+  }
+  const CUT_LINE = (cause) => new RegExp(
+    `\\[cache-fix\\] stream ended before message_stop: request-id=req_cut bytes=${Buffer.byteLength(CHUNK)} cause=${cause}\\n$`);
+
+  it("logs the upstream's error code when the upstream drops mid-body and the client is still there", async () => {
+    const lines = await cutLine((r) => setTimeout(() => r.socket.destroy(), 50), false);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], CUT_LINE("ECONNRESET"));
+  });
+
+  it("logs client-closed when the client hangs up mid-body and the abort errors the upstream", async () => {
+    const lines = await cutLine(() => {}, true);
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], CUT_LINE("client-closed"));
+  });
 });
