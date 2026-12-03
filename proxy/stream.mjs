@@ -112,7 +112,8 @@ export async function streamResponse(upstreamRes, clientRes, telemetry, extSnaps
       await processLine(buffer, clientRes, telemetry, extSnapshot, meta, responseHeaders);
     }
   } catch (err) {
-    cause = err.code || err.name || "error";
+    // A client hang-up aborts the upstream request, so its error is ours, not the upstream's.
+    cause = clientRes.destroyed ? "client-closed" : err.code || err.name || "error";
     throw err;
   } finally {
     if (!telemetry.messageStop) {

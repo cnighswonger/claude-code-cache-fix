@@ -162,6 +162,25 @@ describe("stream.mjs", () => {
     assert.match(lines[0], CUT("req_abc", Buffer.byteLength(chunk), "ECONNRESET"));
   });
 
+  it("labels the line client-closed, and still rejects, when the client left before the upstream errored", async () => {
+    const client = mockClientRes();
+    const upstream = Readable.from((async function* () {
+      client.res.destroy();
+      throw Object.assign(new Error("aborted"), { code: "ECONNRESET" });
+    })());
+    const lines = await captureStderr(() =>
+      assert.rejects(streamResponse(upstream, client.res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }), { code: "ECONNRESET" }));
+    assert.equal(lines.length, 1);
+    assert.match(lines[0], CUT("req_abc", 0, "client-closed"));
+  });
+
+  it("counts UTF-8 bytes, not characters, when upstream yields string chunks", async () => {
+    const chunk = sseChunks([{ type: "content_block_delta", delta: { type: "text_delta", text: "héllo" } }])[0];
+    const lines = await captureStderr(() =>
+      streamResponse(Readable.from([chunk]), mockClientRes().res, createTelemetryRecord(), [], {}, { "request-id": "req_abc" }));
+    assert.match(lines[0], CUT("req_abc", Buffer.byteLength(chunk), "EOF"));
+  });
+
   it("logs nothing when the stream ends in message_stop", async () => {
     const chunks = sseChunks([
       { type: "message_start", message: { model: "test" } },
