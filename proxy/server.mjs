@@ -1,7 +1,8 @@
 import http from "node:http";
 import { createHash } from "node:crypto";
 import https from "node:https";
-import { gzipSync } from "node:zlib";
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import { pathToFileURL, URL } from "node:url";
 import config from "./config.mjs";
 import { forwardRequest, parseAbsoluteForm, getAgent, fallbackProxyUrls, lastHop, directLast, defaultPort } from "./upstream.mjs";
@@ -151,6 +152,10 @@ async function preForward(clientReq, clientRes, _abortController, extSnapshot, r
   return { handled: false, parsed, forwardBody, headers, meta };
 }
 
+const gzipAsync = promisify(gzip);
+// Process-lifetime totals for handleMessages forwards, published on /health.
+const _upstreamBytes = { requests: 0, raw_bytes: 0, wire_bytes: 0 };
+
 async function handleMessages(clientReq, clientRes) {
   const abortController = new AbortController();
   const extSnapshot = snapshotRegistry();
@@ -188,11 +193,16 @@ async function handleMessages(clientReq, clientRes) {
   }
   const { parsed, meta } = pre;
   let { forwardBody, headers } = pre;
-  if (config.gzipUpstream && forwardBody.length >= 4096 && !Object.keys(headers).some((k) => k.toLowerCase() === "content-encoding")) {
-    forwardBody = gzipSync(forwardBody, { level: config.gzipUpstreamLevel });
+  const rawBytes = forwardBody.length;
+  // Exact pathname: count_tokens and batches are unmeasured for gzip bodies.
+  if (config.gzipUpstream && new URL(clientReq.url, "http://x").pathname === "/v1/messages"
+      && rawBytes >= 4096 && !Object.keys(headers).some((k) => k.toLowerCase() === "content-encoding")) {
+    forwardBody = await gzipAsync(forwardBody, { level: config.gzipUpstreamLevel });
     headers = { ...headers, "content-encoding": "gzip" };
   }
-  meta._wireBytes = forwardBody.length;
+  _upstreamBytes.requests++;
+  _upstreamBytes.raw_bytes += rawBytes;
+  _upstreamBytes.wire_bytes += forwardBody.length;
 
   const requestedModel = parsed?.model || null;
 
@@ -491,6 +501,7 @@ function handleHealth(req, res) {
     // sweep reported 0 violations; the same corpus under the real gate set
     // reported 2.
     gates: _gates,
+    upstream_bytes: _upstreamBytes,
     // The port we are ACTUALLY listening on. Both outages were invisible
     // because every field above reports what is CONFIGURED: one proxy bound
     // 9801 while the fleet dialled 9901, and `status: ok` was true of it the

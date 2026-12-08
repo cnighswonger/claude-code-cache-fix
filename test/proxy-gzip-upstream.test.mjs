@@ -13,15 +13,25 @@ import { startProxy } from "../proxy/server.mjs";
 const BIG = JSON.stringify({ model: "test", messages: [], pad: "x".repeat(6000) });
 const SMALL = JSON.stringify({ model: "test", messages: [] });
 
-function post(port, data, headers = {}) {
+function post(port, data, headers = {}, path = "/v1/messages") {
   return new Promise((resolve, reject) => {
     const req = http.request(
-      { hostname: "127.0.0.1", port, path: "/v1/messages", method: "POST",
+      { hostname: "127.0.0.1", port, path, method: "POST",
         headers: { "content-type": "application/json", ...headers } },
       (res) => { res.resume(); res.on("end", resolve); },
     );
     req.on("error", reject);
     req.end(data);
+  });
+}
+
+function getJson(port, path) {
+  return new Promise((resolve, reject) => {
+    http.get({ hostname: "127.0.0.1", port, path }, (res) => {
+      const c = [];
+      res.on("data", (d) => c.push(d));
+      res.on("end", () => resolve(JSON.parse(Buffer.concat(c).toString())));
+    }).on("error", reject);
   });
 }
 
@@ -31,6 +41,11 @@ describe("gzip upstream", () => {
   before(async () => {
     extDir = await mkdtemp(join(tmpdir(), "gzip-upstream-ext-"));
     await writeFile(join(extDir, "extensions.json"), JSON.stringify({}));
+    // Pipeline probe: rewrites the body only when the client sends x-mutate.
+    await writeFile(join(extDir, "mutator.mjs"), `export default {
+      name: "mutator", order: 100,
+      onRequest(ctx) { if (ctx.headers["x-mutate"] && ctx.body) ctx.body.pad = "y".repeat(6000); },
+    };`);
     upstream = http.createServer((req, res) => {
       const chunks = [];
       req.on("data", (c) => chunks.push(c));
@@ -82,5 +97,57 @@ describe("gzip upstream", () => {
     await post(handle.port, BIG, { "content-encoding": "identity" });
     assert.equal(got.body.toString(), BIG);
     assert.equal(got.headers["content-encoding"], "identity");
+  });
+
+  it("on, /v1/messages?beta=true (query string) is gzipped", async () => {
+    process.env.CACHE_FIX_GZIP_UPSTREAM = "1";
+    await post(handle.port, BIG, {}, "/v1/messages?beta=true");
+    assert.equal(got.headers["content-encoding"], "gzip");
+  });
+
+  it("on, /v1/messages/count_tokens: untouched", async () => {
+    process.env.CACHE_FIX_GZIP_UPSTREAM = "1";
+    await post(handle.port, BIG, {}, "/v1/messages/count_tokens");
+    assert.equal(got.body.toString(), BIG);
+    assert.equal(got.headers["content-encoding"], undefined);
+  });
+
+  it("on: gzip runs after the pipeline (gunzipped body is the extension's change)", async () => {
+    process.env.CACHE_FIX_GZIP_UPSTREAM = "1";
+    await post(handle.port, BIG, { "x-mutate": "1" });
+    const changed = JSON.stringify({ model: "test", messages: [], pad: "y".repeat(6000) });
+    assert.equal(got.headers["content-encoding"], "gzip");
+    assert.equal(gunzipSync(got.body).toString(), changed);
+  });
+
+  it("/health counts forwards: requests, raw bytes, wire bytes (on and off)", async () => {
+    const stats = async () => (await getJson(handle.port, "/health")).upstream_bytes;
+    const a = await stats();
+    await post(handle.port, BIG);
+    const b = await stats();
+    assert.equal(b.requests - a.requests, 1);
+    assert.equal(b.raw_bytes - a.raw_bytes, BIG.length);
+    assert.equal(b.wire_bytes - a.wire_bytes, BIG.length);
+    process.env.CACHE_FIX_GZIP_UPSTREAM = "1";
+    await post(handle.port, BIG);
+    const c = await stats();
+    assert.equal(c.requests - b.requests, 1);
+    assert.equal(c.raw_bytes - b.raw_bytes, BIG.length);
+    assert.equal(c.wire_bytes - b.wire_bytes, got.body.length);
+    assert.ok(got.body.length < BIG.length);
+  });
+
+  it("/health publishes the gzip gate values", async () => {
+    process.env.CACHE_FIX_GZIP_UPSTREAM = "1";
+    process.env.CACHE_FIX_GZIP_LEVEL = "3";
+    const h2 = await startProxy({ port: 0, watch: false, extensionsDir: extDir, extensionsConfig: join(extDir, "extensions.json") });
+    try {
+      const h = await getJson(h2.port, "/health");
+      assert.equal(h.gates.CACHE_FIX_GZIP_UPSTREAM, "1");
+      assert.equal(h.gates.CACHE_FIX_GZIP_LEVEL, "3");
+    } finally {
+      await h2.close();
+      delete process.env.CACHE_FIX_GZIP_LEVEL;
+    }
   });
 });

@@ -111,7 +111,8 @@ test("the allowlist contains no path, URL, command or credential key", () => {
   // on/off switch ("write the usage log?") while `*_LOG_PATH` names where it
   // goes. Only the latter is a location.
   const forbidden = /(_(PATH|DIR|URL|CMD|FILE|CRED|SCOPE|UPSTREAM|SENTINEL|PATTERN|PREFIX|REPLACEMENT|KEYS|PLAN)|_CLIENT_ID|_LOG_PATH|_STATE)$/;
-  const offenders = [...PUBLISHABLE_GATES].filter((k) => forbidden.test(k));
+  // CACHE_FIX_GZIP_UPSTREAM is a 0/1 switch, not the upstream URL.
+  const offenders = [...PUBLISHABLE_GATES].filter((k) => forbidden.test(k) && k !== "CACHE_FIX_GZIP_UPSTREAM");
   assert.deepEqual(offenders, [],
     `these allowlisted keys name a location or a secret rather than a gate:\n${offenders.join("\n")}`);
 });

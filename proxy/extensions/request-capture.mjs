@@ -178,7 +178,6 @@ export function buildOutcomeRecord(ctx, id, key, now = new Date()) {
     // point the outbound bytes exist.
     outSha: ctx?.meta?._forwardedSha ?? null,
     outBytes: ctx?.meta?._forwardedBytes ?? null,
-    wireBytes: ctx?.meta?._wireBytes ?? null,
     // Wall time from request to first usage — separates "the cache was cold"
     // from "the request was slow for another reason".
     ms: ctx?.meta?._captureStart ? Date.now() - ctx.meta._captureStart : null,

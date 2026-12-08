@@ -31,6 +31,7 @@
 export const PUBLISHABLE_GATES = new Set([
   // Pipeline switches (the production set in cache-fix-proxy.service).
   "CACHE_FIX_FORWARD_PROXY",
+  "CACHE_FIX_GZIP_UPSTREAM",
   "CACHE_FIX_INSERTION_NORMALIZE",
   "CACHE_FIX_OUTPUT_GUARD",
   "CACHE_FIX_PREFIXDIFF",
@@ -63,6 +64,7 @@ export const PUBLISHABLE_GATES = new Set([
   "CACHE_FIX_WORKFLOW_AGENT_DERIVATION",
   // Numeric budgets and limits — a size, never an identifier.
   "CACHE_FIX_CAPTURE_MAX_MB",
+  "CACHE_FIX_GZIP_LEVEL",
   "CACHE_FIX_IMAGE_COUNT_MAX",
   "CACHE_FIX_IMAGE_KEEP_LAST",
   "CACHE_FIX_IMAGE_MAX_DIM",
