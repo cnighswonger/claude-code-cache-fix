@@ -2,7 +2,6 @@ import http from "node:http";
 import { createHash } from "node:crypto";
 import https from "node:https";
 import { gzip } from "node:zlib";
-import { promisify } from "node:util";
 import { pathToFileURL, URL } from "node:url";
 import config from "./config.mjs";
 import { forwardRequest, parseAbsoluteForm, getAgent, fallbackProxyUrls, lastHop, directLast, defaultPort } from "./upstream.mjs";
@@ -33,6 +32,9 @@ import { claudeHome } from "./claude-home.mjs";
 // bin/ and proxy/ share no module; a new one carrying three values would exist
 // only to avoid restating them, so they are restated and cross-referenced.
 const PROBE_TIMEOUT_MS = Number(process.env.CACHE_FIX_PROBE_TIMEOUT_MS) || 2_000;
+const gzipAsync = util.promisify(gzip);
+// Process-lifetime totals for handleMessages forwards, published on /health.
+const _upstreamBytes = { requests: 0, raw_bytes: 0, wire_bytes: 0 };
 
 function debugLogPath() {
   return process.env.CACHE_FIX_DEBUG_LOG ||
@@ -151,10 +153,6 @@ async function preForward(clientReq, clientRes, _abortController, extSnapshot, r
 
   return { handled: false, parsed, forwardBody, headers, meta };
 }
-
-const gzipAsync = promisify(gzip);
-// Process-lifetime totals for handleMessages forwards, published on /health.
-const _upstreamBytes = { requests: 0, raw_bytes: 0, wire_bytes: 0 };
 
 async function handleMessages(clientReq, clientRes) {
   const abortController = new AbortController();
