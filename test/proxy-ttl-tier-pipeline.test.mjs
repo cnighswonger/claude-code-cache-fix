@@ -32,10 +32,10 @@ async function withEnv(envOverrides, fn) {
   }
 }
 
-async function loadAndRun(body, envOverrides = {}) {
+async function loadAndRun(body, envOverrides = {}, headers = {}) {
   return withEnv(envOverrides, async () => {
     const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
-    const ctx = { body, headers: {}, meta: {} };
+    const ctx = { body, headers, meta: {} };
     await runOnRequest(ctx, exts);
     return ctx;
   });
@@ -251,4 +251,42 @@ test("[pipeline #22] CACHE_FIX_TTL_MAIN=1h + detected 5m → blocks injected wit
   const lastBlock = lastMsg.content[lastMsg.content.length - 1];
   assert.deepEqual(lastBlock.cache_control, { type: "ephemeral", ttl: "5m" },
     "auto-detection must upgrade explicit 1h-env to 5m when payload shows 5m markers");
+});
+
+// --- explicit 1h decides nothing by itself: the agent-id header marks a subagent, an explicit 1h keeps main's ttl ---
+
+const bareBody = () => ({
+  system: [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } }],
+  messages: [{ role: "user", content: [{ type: "text", text: "Run the step", cache_control: { type: "ephemeral" } }] }],
+});
+const AGENT = { "x-claude-code-agent-id": "pipeline-light" };
+
+test("[pipeline #23] main's explicit 1h on a user-message marker (stripped by normalize) → message marker stays 1h", async () => {
+  const body = {
+    system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral", ttl: "1h" } }],
+    messages: [{
+      role: "user",
+      content: [
+        { type: "text", text: "older turn", cache_control: { type: "ephemeral", ttl: "1h" } },
+        { type: "text", text: "latest turn" },
+      ],
+    }],
+  };
+  const ctx = await loadAndRun(body, { CACHE_FIX_TTL_SUBAGENT: "5m" }, AGENT);
+  assert.equal(ctx.meta._ttlExplicit1h, true);
+  assert.equal(ctx.body.messages[0].content[0].cache_control, undefined, "normalize stripped the original marker");
+  assert.deepEqual(ctx.body.messages[0].content[1].cache_control, { type: "ephemeral", ttl: "1h" });
+});
+
+test("[pipeline #24] agent-id header, no ttl anywhere → subagent ttl", async () => {
+  const ctx = await loadAndRun(bareBody(), { CACHE_FIX_TTL_SUBAGENT: "5m" }, AGENT);
+  assert.equal(ctx.meta._ttlExplicit1h, false);
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "5m" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });
+});
+
+test("[pipeline #25] no agent-id header, no ttl anywhere → main ttl", async () => {
+  const ctx = await loadAndRun(bareBody(), { CACHE_FIX_TTL_SUBAGENT: "5m" });
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "1h" });
 });
