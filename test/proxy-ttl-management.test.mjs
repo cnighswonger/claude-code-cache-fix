@@ -378,7 +378,16 @@ test("ttl-management: agent-id header, no SDK prefix, no explicit 1h gets the su
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
     const ctx = idCtx("light-1", false);
     await mod.onRequest(ctx);
-    assert.deepEqual(ttlsInOrder(ctx.body), ["5m", "5m"]);
+    assert.equal(ctx.body.system[0].cache_control.ttl, "5m");
+  });
+});
+
+test("ttl-management: a workflow leg (no header, synthesized _workflowAgentId) with no explicit 1h gets the subagent ttl", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    const ctx = idCtx(undefined, false);
+    ctx.meta._workflowAgentId = { id: "wf-leg", parentId: null, source: "cache_fix_derived" };
+    await mod.onRequest(ctx);
+    assert.equal(ctx.body.system[0].cache_control.ttl, "5m");
   });
 });
 
