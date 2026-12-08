@@ -45,7 +45,10 @@ describe("gzip upstream", () => {
     // Pipeline probe: rewrites the body only when the client sends x-mutate.
     await writeFile(join(extDir, "mutator.mjs"), `export default {
       name: "mutator", order: 100,
-      onRequest(ctx) { if (ctx.headers["x-mutate"] && ctx.body) ctx.body.pad = "y".repeat(6000); },
+      async onRequest(ctx) {
+        if (ctx.headers["x-slow"]) await new Promise((r) => setTimeout(r, 200));
+        if (ctx.headers["x-mutate"] && ctx.body) ctx.body.pad = "y".repeat(6000);
+      },
     };`);
     upstream = http.createServer((req, res) => {
       const chunks = [];
@@ -149,6 +152,18 @@ describe("gzip upstream", () => {
     process.env.CACHE_FIX_PROXY_UPSTREAM = `http://127.0.0.1:${deadPort}`;
     try { await post(handle.port, BIG); } finally { process.env.CACHE_FIX_PROXY_UPSTREAM = live; }
     assert.deepEqual(await stats(), a);
+  });
+
+  it("on, client hangs up before the gzip step: nothing is forwarded", async () => {
+    process.env.CACHE_FIX_UPSTREAM_GZIP = "1";
+    const req = http.request({ hostname: "127.0.0.1", port: handle.port, path: "/v1/messages", method: "POST",
+      headers: { "content-type": "application/json", "x-slow": "1" } });
+    req.on("error", () => {});
+    req.end(BIG);
+    await new Promise((r) => setTimeout(r, 50));
+    req.destroy();
+    await new Promise((r) => setTimeout(r, 400));
+    assert.equal(got, null);
   });
 
   it("/health publishes the gzip gate values", async () => {
