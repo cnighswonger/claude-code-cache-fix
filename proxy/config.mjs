@@ -101,8 +101,8 @@ const config = {
   // the standard native-install launcher (~/.local/bin/claude) at runtime.
   get downloadBinaryPath() { return process.env.CACHE_FIX_DOWNLOAD_BINARY || ""; },
   // Opt-in gzip of the /v1/messages body on the wire to upstream, after the pipeline.
-  get gzipUpstream() { return process.env.CACHE_FIX_GZIP_UPSTREAM === "1"; },
-  get gzipUpstreamLevel() { const n = envInt("CACHE_FIX_GZIP_LEVEL", 6); return n >= 1 && n <= 9 ? n : 6; },
+  get gzipUpstream() { return process.env.CACHE_FIX_UPSTREAM_GZIP === "1"; },
+  get gzipUpstreamLevel() { const n = envInt("CACHE_FIX_UPSTREAM_GZIP_LEVEL", 6); return n >= 1 && n <= 9 ? n : 6; },
   get oauthRefreshMarginMs() { return envInt("CACHE_FIX_OAUTH_REFRESH_MARGIN_MS", 2 * 60 * 60 * 1000); }, // 2h
   get oauthTickMs() { return envInt("CACHE_FIX_OAUTH_TICK_MS", 5 * 60 * 1000); }, // 5min
   // §2a hard deadline — strictly below the client's 10s stale-break.

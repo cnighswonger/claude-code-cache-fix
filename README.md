@@ -450,10 +450,10 @@ All proxy settings are controlled via environment variables. Set them before sta
 | `CACHE_FIX_FORWARD_PROXY` | unset | Set to `on` for forward-proxy mode (HTTP CONNECT + selective MITM of the upstream host) so the client points `HTTPS_PROXY` at the proxy instead of `ANTHROPIC_BASE_URL`, keeping Remote Control enabled. See [Forward-proxy mode](#forward-proxy-mode-keeps-remote-control-working). |
 | `CACHE_FIX_CA_DIR` | `~/.claude/cache-fix-ca` | Directory for the forward-proxy CA/leaf cert (generated once on first start). The client trusts `ca.pem` via `NODE_EXTRA_CA_CERTS`. |
 | `CACHE_FIX_PROXY_TIMEOUT` | `600000` | Request timeout in milliseconds |
-| `CACHE_FIX_GZIP_UPSTREAM` | unset | Set to `1` to gzip `/v1/messages` bodies of 4096 bytes or more on the wire to upstream (exact path `/v1/messages`, after the extension pipeline; skipped if the request already has a `content-encoding`). Cumulative `upstream_bytes` (requests, raw_bytes, wire_bytes) is on `/health` |
-| `CACHE_FIX_GZIP_LEVEL` | `6` | gzip level 1-9 for `CACHE_FIX_GZIP_UPSTREAM` (out of range falls back to 6) |
 | `CACHE_FIX_EXTENSIONS_DIR` | `proxy/extensions/` | Directory for extension `.mjs` files |
 | `CACHE_FIX_EXTENSIONS_CONFIG` | `proxy/extensions.json` | Extension configuration file |
+| `CACHE_FIX_UPSTREAM_GZIP` | unset | Set to `1` to gzip `/v1/messages` bodies of 4096 bytes or more on the wire to upstream (exact path `/v1/messages`, after the extension pipeline; skipped if the request already has a `content-encoding`). Cumulative `upstream_bytes` (requests, raw_bytes, wire_bytes) is on `/health` |
+| `CACHE_FIX_UPSTREAM_GZIP_LEVEL` | `6` | gzip level 1-9 for `CACHE_FIX_UPSTREAM_GZIP` (out of range falls back to 6) |
 | `CACHE_FIX_DEBUG` | `0` | Enable debug logging |
 | `CACHE_FIX_HOT_RELOAD` | unset | Set to `on` to enable in-process extension hot-reload. Off by default as of v4.0.0 — see [Upgrading from v3.x](#upgrading-from-v3x) for details and the supervisor restart flow. |
 | `CACHE_FIX_READ_DEDUPE` | unset | Set to `1` to dedupe repeat `Read` tool results that re-appear unchanged across turns. Keeps the first occurrence intact; replaces later byte-identical ones (keyed on `file_path` + content + `offset` + `limit`) with a stable pointer line. Default-off; opt in per session to validate before broader rollout. See [extension impact guide](docs/extension-impact-guide.md). |

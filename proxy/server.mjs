@@ -199,10 +199,9 @@ async function handleMessages(clientReq, clientRes) {
       && rawBytes >= 4096 && !Object.keys(headers).some((k) => k.toLowerCase() === "content-encoding")) {
     forwardBody = await gzipAsync(forwardBody, { level: config.gzipUpstreamLevel });
     headers = { ...headers, "content-encoding": "gzip" };
+    // A client that hung up during compression must not cause a billed upstream request.
+    if (abortController.signal.aborted) return;
   }
-  _upstreamBytes.requests++;
-  _upstreamBytes.raw_bytes += rawBytes;
-  _upstreamBytes.wire_bytes += forwardBody.length;
 
   const requestedModel = parsed?.model || null;
 
@@ -218,6 +217,9 @@ async function handleMessages(clientReq, clientRes) {
       forwardBody,
       abortController.signal
     ));
+    _upstreamBytes.requests++;
+    _upstreamBytes.raw_bytes += rawBytes;
+    _upstreamBytes.wire_bytes += forwardBody.length;
   } catch (err) {
     debugLog("[PROXY] forwardRequest error:", err.message);
     if (abortController.signal.aborted) return;
