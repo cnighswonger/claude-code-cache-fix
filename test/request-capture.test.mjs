@@ -163,6 +163,14 @@ test("outcome record carries the full usage the API reported", () => {
   assert.ok(r.ms >= 100);
 });
 
+test("outcome record carries wireBytes beside outBytes, null when never set", () => {
+  const cacheStats = { cacheRead: 1 };
+  const r = buildOutcomeRecord({ meta: { cacheStats, _forwardedBytes: 9000, _wireBytes: 1200 } }, "cap123", "s-key");
+  assert.equal(r.outBytes, 9000);
+  assert.equal(r.wireBytes, 1200);
+  assert.equal(buildOutcomeRecord({ meta: { cacheStats } }, "cap123", "s-key").wireBytes, null);
+});
+
 test("BITE — no usage means NO record, never a zeroed guess", () => {
   // cache-telemetry populates meta.cacheStats. If it is off, or the stream was
   // cancelled before message_start, there is nothing to report — and emitting

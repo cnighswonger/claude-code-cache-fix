@@ -1,6 +1,7 @@
 import http from "node:http";
 import { createHash } from "node:crypto";
 import https from "node:https";
+import { gzipSync } from "node:zlib";
 import { pathToFileURL, URL } from "node:url";
 import config from "./config.mjs";
 import { forwardRequest, parseAbsoluteForm, getAgent, fallbackProxyUrls, lastHop, directLast, defaultPort } from "./upstream.mjs";
@@ -185,7 +186,13 @@ async function handleMessages(clientReq, clientRes) {
              "response headers:", redactHeaders(clientRes.getHeaders()));
     return;
   }
-  const { parsed, forwardBody, headers, meta } = pre;
+  const { parsed, meta } = pre;
+  let { forwardBody, headers } = pre;
+  if (config.gzipUpstream && forwardBody.length >= 4096 && !Object.keys(headers).some((k) => k.toLowerCase() === "content-encoding")) {
+    forwardBody = gzipSync(forwardBody, { level: config.gzipUpstreamLevel });
+    headers = { ...headers, "content-encoding": "gzip" };
+  }
+  meta._wireBytes = forwardBody.length;
 
   const requestedModel = parsed?.model || null;
 
