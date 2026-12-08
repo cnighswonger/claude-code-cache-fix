@@ -1,6 +1,7 @@
 import http from "node:http";
 import { createHash } from "node:crypto";
 import https from "node:https";
+import { gzip } from "node:zlib";
 import { pathToFileURL, URL } from "node:url";
 import config from "./config.mjs";
 import { forwardRequest, parseAbsoluteForm, getAgent, fallbackProxyUrls, lastHop, directLast, defaultPort } from "./upstream.mjs";
@@ -31,6 +32,9 @@ import { claudeHome } from "./claude-home.mjs";
 // bin/ and proxy/ share no module; a new one carrying three values would exist
 // only to avoid restating them, so they are restated and cross-referenced.
 const PROBE_TIMEOUT_MS = Number(process.env.CACHE_FIX_PROBE_TIMEOUT_MS) || 2_000;
+const gzipAsync = util.promisify(gzip);
+// Process-lifetime totals for handleMessages forwards, published on /health.
+const _upstreamBytes = { requests: 0, raw_bytes: 0, wire_bytes: 0 };
 
 function debugLogPath() {
   return process.env.CACHE_FIX_DEBUG_LOG ||
@@ -185,7 +189,17 @@ async function handleMessages(clientReq, clientRes) {
              "response headers:", redactHeaders(clientRes.getHeaders()));
     return;
   }
-  const { parsed, forwardBody, headers, meta } = pre;
+  const { parsed, meta } = pre;
+  let { forwardBody, headers } = pre;
+  const rawBytes = forwardBody.length;
+  // Exact pathname: count_tokens and batches are unmeasured for gzip bodies.
+  if (config.gzipUpstream && new URL(clientReq.url, "http://x").pathname === "/v1/messages"
+      && rawBytes >= 4096 && !Object.keys(headers).some((k) => k.toLowerCase() === "content-encoding")) {
+    forwardBody = await gzipAsync(forwardBody, { level: config.gzipUpstreamLevel });
+    headers = { ...headers, "content-encoding": "gzip" };
+    // A client that hung up during compression must not cause a billed upstream request.
+    if (abortController.signal.aborted) return;
+  }
 
   const requestedModel = parsed?.model || null;
 
@@ -201,6 +215,9 @@ async function handleMessages(clientReq, clientRes) {
       forwardBody,
       abortController.signal
     ));
+    _upstreamBytes.requests++;
+    _upstreamBytes.raw_bytes += rawBytes;
+    _upstreamBytes.wire_bytes += forwardBody.length;
   } catch (err) {
     debugLog("[PROXY] forwardRequest error:", err.message);
     if (abortController.signal.aborted) return;
@@ -484,6 +501,7 @@ function handleHealth(req, res) {
     // sweep reported 0 violations; the same corpus under the real gate set
     // reported 2.
     gates: _gates,
+    upstream_bytes: _upstreamBytes,
     // The port we are ACTUALLY listening on. Both outages were invisible
     // because every field above reports what is CONFIGURED: one proxy bound
     // 9801 while the fleet dialled 9901, and `status: ok` was true of it the

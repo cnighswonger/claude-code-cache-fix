@@ -39,6 +39,7 @@ export const PUBLISHABLE_GATES = new Set([
   "CACHE_FIX_TOOL_REWRITE",
   "CACHE_FIX_UPSTREAM_DETECTION",
   "CACHE_FIX_UPSTREAM_ERROR_LOG",
+  "CACHE_FIX_UPSTREAM_GZIP",
   "CACHE_FIX_VOLATILE_PIN",
   // Further behaviour switches, same character.
   "CACHE_FIX_AUTO_1M_GUARD",
@@ -72,6 +73,7 @@ export const PUBLISHABLE_GATES = new Set([
   "CACHE_FIX_SESSION_BUDGET_TOKENS",
   "CACHE_FIX_TTL_MAIN",
   "CACHE_FIX_TTL_SUBAGENT",
+  "CACHE_FIX_UPSTREAM_GZIP_LEVEL",
 ]);
 
 export const REDACTED = "<redacted>";
