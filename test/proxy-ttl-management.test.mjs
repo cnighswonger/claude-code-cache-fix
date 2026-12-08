@@ -364,3 +364,37 @@ test("ttl-management: the remembered subagent ids are bounded, oldest evicted fi
     assert.deepEqual(ttlsInOrder(newest.body), ["5m", "5m"], "newest id is still remembered");
   });
 });
+
+// --- Claude Code sends an explicit ttl "1h" per its TTL settings, not per request kind; a request with an
+// agent-id header and no explicit 1h is a light subagent whatever its system says ---
+
+const idCtx = (id, explicit1h) => {
+  const ctx = continueCtx(id);
+  if (explicit1h !== undefined) ctx.meta._ttlExplicit1h = explicit1h;
+  return ctx;
+};
+
+test("ttl-management: agent-id header, no SDK prefix, no explicit 1h gets the subagent ttl", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    const ctx = idCtx("light-1", false);
+    await mod.onRequest(ctx);
+    assert.deepEqual(ttlsInOrder(ctx.body), ["5m", "5m"]);
+  });
+});
+
+test("ttl-management: agent-id header with an explicit 1h keeps the main ttl", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    const ctx = idCtx("lead-1", true);
+    await mod.onRequest(ctx);
+    assert.deepEqual(ttlsInOrder(ctx.body), ["1h", "1h"]);
+  });
+});
+
+test("ttl-management: no agent-id header and no explicit 1h (a -p first turn) keeps the main ttl; detect absent too", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    for (const ctx of [idCtx(undefined, false), idCtx("light-2")]) {
+      await mod.onRequest(ctx);
+      assert.deepEqual(ttlsInOrder(ctx.body), ["1h", "1h"]);
+    }
+  });
+});

@@ -49,6 +49,8 @@ export default {
       SUBAGENT_IDS.add(agentId);
       if (SUBAGENT_IDS.size > MAX_SUBAGENT_IDS) SUBAGENT_IDS.delete(SUBAGENT_IDS.values().next().value);
     } else if (agentId && SUBAGENT_IDS.has(agentId)) requestType = "subagent";
+    // Explicit 1h follows the TTL settings, not the request kind: an agent-id request that names none is a light subagent.
+    if (agentId && ctx.meta?._ttlExplicit1h === false) requestType = "subagent";
     const ttlValue = requestType === "subagent" ? TTL_SUBAGENT : TTL_MAIN;
 
     if (ttlValue === "none") return;
