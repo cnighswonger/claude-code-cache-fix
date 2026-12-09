@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 import { homedir } from "node:os";
 import util from "node:util";
+import zlib from "node:zlib";
 import { claudeHome } from "./claude-home.mjs";
 
 // The ceiling on this layer's one shell-out, snapshotted at load so it means the
@@ -99,9 +100,24 @@ function collectBody(req) {
 async function preForward(clientReq, clientRes, _abortController, extSnapshot, routeName, baseMeta = {}) {
   const rawBody = await collectBody(clientReq);
 
+  // Claude Code gzips its body when CLAUDE_CODE_GZIP_REQUEST_BODIES=1; without decoding, no fix would run.
+  const encoding = (clientReq.headers["content-encoding"] || "").trim().toLowerCase();
+  let jsonBytes = rawBody;
+  let wasGzip = false;
+  if (encoding === "gzip") {
+    try {
+      jsonBytes = await util.promisify(zlib.gunzip)(rawBody);
+      wasGzip = true;
+    } catch (err) {
+      console.error("[PROXY] gzip request body failed to decode, forwarded as received:", err.message);
+    }
+  } else if (encoding && encoding !== "identity") {
+    console.error(`[PROXY] content-encoding "${encoding}" is not decoded, forwarded as received`);
+  }
+
   let parsed;
   try {
-    parsed = JSON.parse(rawBody);
+    parsed = JSON.parse(jsonBytes);
   } catch {
     parsed = null;
   }
@@ -143,6 +159,7 @@ async function preForward(clientReq, clientRes, _abortController, extSnapshot, r
       // answers.
       meta._forwardedSha = createHash("sha256").update(forwardBody).digest("hex").slice(0, 16);
       meta._forwardedBytes = forwardBody.length;
+      if (wasGzip) forwardBody = await util.promisify(zlib.gzip)(forwardBody);
     }
     headers = reqCtx.headers;
   }
