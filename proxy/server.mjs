@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 import { homedir } from "node:os";
 import util from "node:util";
-import { gunzip, gzip } from "node:zlib";
+import zlib from "node:zlib";
 import { claudeHome } from "./claude-home.mjs";
 
 // The ceiling on this layer's one shell-out, snapshotted at load so it means the
@@ -106,7 +106,7 @@ async function preForward(clientReq, clientRes, _abortController, extSnapshot, r
   let wasGzip = false;
   if (encoding === "gzip") {
     try {
-      jsonBytes = await util.promisify(gunzip)(rawBody);
+      jsonBytes = await util.promisify(zlib.gunzip)(rawBody);
       wasGzip = true;
     } catch (err) {
       console.error("[PROXY] gzip request body failed to decode, forwarded as received:", err.message);
@@ -159,7 +159,7 @@ async function preForward(clientReq, clientRes, _abortController, extSnapshot, r
       // answers.
       meta._forwardedSha = createHash("sha256").update(forwardBody).digest("hex").slice(0, 16);
       meta._forwardedBytes = forwardBody.length;
-      if (wasGzip) forwardBody = await util.promisify(gzip)(forwardBody);
+      if (wasGzip) forwardBody = await util.promisify(zlib.gzip)(forwardBody);
     }
     headers = reqCtx.headers;
   }
