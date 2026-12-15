@@ -137,7 +137,7 @@ The previous round-2 directive's "longer than CC's 5s so we can DIFFERENTIATE" r
 
 **Critical prototype-validation step:** before merge, the implementation PR must demonstrate (a) that CC Desktop's PR poller actually resolves `gh` through the user's PATH on the target platform, AND (b) that the shim renders its verdict within CC's 5-second window.
 
-**Linux (visits-01) validation:**
+**Linux (the operator host) validation:**
 
 1. Install the shim.
 2. Run a CC Desktop session that triggers PR polling.
@@ -290,7 +290,7 @@ In scope:
 - README citing CC#67055, classification table, limitations (per-feeder-path coverage table from above; behavioral-change disclosure; macOS launchd-PATH caveat; native-Windows non-coverage), sunset plan, troubleshooting section documenting the **specific `gh` version range the classification table was validated against** (closes round-1 attention #6 remainder; classification anchors on `gh`'s output strings, which `gh` has historically reworded across versions — a documented version range tells users when the table may need refresh).
 - New CI workflow `.github/workflows/test-shim.yml` (linux + macOS).
 - TRACKED_ISSUES.md entry.
-- Prototype-validation step on visits-01 documented in the PR body before merge.
+- Prototype-validation step on the operator Linux host documented in the PR body before merge.
 
 Out of scope (deferred):
 - Windows PowerShell port. **Native Windows CC Desktop is NOT covered by a bash shim** (closes round-2 N3): CC Desktop on Windows spawns `gh.exe` through Windows PATH resolution; a bash shim on a WSL or Git-Bash PATH is invisible to that spawn. The round-2 directive's "covered for Windows users on WSL/Git-Bash" claim was false for the CC#67055 toast specifically. Windows users running CC Desktop natively must wait for a future PowerShell port or for Anthropic's classifier fix. Windows users running CC inside WSL with CC Desktop also inside WSL would be covered by the bash shim, but that's an uncommon configuration; do not claim it as general Windows support.
@@ -319,9 +319,9 @@ The mechanism (PATH shim) is OS-level interception. The directive does not use t
 - Install idempotence: install twice → no-op the second time.
 - Uninstall behavior: install over existing different-version shim → backup created at `<target>.bak.<timestamp>`; uninstall removes the current shim AND any `<target>.bak.*` shim backups (verifying each is a shim before removing). **No restore-from-backup step** — every `.bak` is by definition an older shim (install refuses to overwrite non-shim files), so "restoring" would silently reinstate an outdated shim. This was the round-2 N2 logic inversion; round-3 corrected it; the round-2 test-plan line for "backup/restore behavior present" is removed accordingly.
 
-**Prototype validation (mandatory merge gate)** — must happen on Linux (visits-01) before implementation PR can merge, matching the rewritten validation experiment in §"Critical prototype-validation step" above:
+**Prototype validation (mandatory merge gate)** — must happen on Linux (the operator host) before implementation PR can merge, matching the rewritten validation experiment in §"Critical prototype-validation step" above:
 
-1. Install the shim on visits-01.
+1. Install the shim on the operator Linux host.
 2. Run a CC Desktop session that triggers PR polling.
 3. Confirm via shim-side debug-logging that the shim received the `auth status` invocation. (If no, mechanism is dead, withdraw directive.)
 4. Mock the real `gh` to sleep 8 seconds (longer than CC's 5s window). Verify the shim's 4s internal timeout fires and exits 0 in time for CC to read it. **The false toast must NOT fire** (vs. baseline without shim where it does at the 5s mark).
@@ -358,7 +358,7 @@ Out of scope (no changes):
 
 - [ ] Directive does NOT claim internal burn-in. This is a greenfield tool.
 - [ ] Mechanism is documented as PATH shim, not CC hook, throughout.
-- [ ] Prototype validation step (visits-01, mechanism actually intercepts CC Desktop's invocation) ran successfully — results attached as PR comment.
+- [ ] Prototype validation step (operator Linux host, mechanism actually intercepts CC Desktop's invocation) ran successfully — results attached as PR comment.
 - [ ] Portable timeout: bash-native, or detected `gtimeout`/`timeout`; works on stock macOS.
 - [ ] bash 3.2 floor: macOS CI runner explicitly invokes `/bin/bash $(which bats) tests/`; every test asserts `BASH_VERSION` starts with `3.2` in setup. (shellcheck runs in default mode for general lint; `-s sh` is NOT the floor verifier.)
 - [ ] Shim internal timeout ≤ 4s — verified against CC's 5s spawn-timeout window.
