@@ -64,7 +64,7 @@ The discovery procedure (per `playbook_cc_binary_inspection.md`):
 
 1. Pull the npm tarball for the targeted CC version. Record the sha256.
 2. Run the cc-watch inspection script that locates Workflow-tool prompt fragments.
-3. Validate the candidate marker strings against captured Workflow fan-out traffic on visits-01.
+3. Validate the candidate marker strings against captured Workflow fan-out traffic on the operator Linux host.
 4. Record findings in `workflow-markers.mjs` with the format:
 
 ```js
