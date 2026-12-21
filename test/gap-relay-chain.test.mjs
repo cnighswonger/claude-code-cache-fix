@@ -29,12 +29,31 @@ const relayPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "ga
 // evidence that would narrow it.
 const endpoint = async (name, touched) => {
   const s = net.createServer((c) => {
-    touched.push(name);
+    touched.push({ name, peer: c.remotePort });
     c.once("data", () => c.write("HTTP/1.1 200 Connection Established\r\n\r\n"));
     c.on("error", () => {});
   });
   await new Promise((r) => s.listen(0, "127.0.0.1", r));
   return { srv: s, port: s.address().port };
+};
+
+// WHOSE CONNECTION WAS IT. An endpoint listens on an ephemeral port that any
+// process can connect to, so a touch alone does not say the relay dialled. The
+// relay is started with this preload, which reports the local port of each
+// socket it connects; reached() keeps only the touches from those ports.
+// nextTick, because a dial to an IP literal binds one tick after connect().
+const DIAL_TRACE = "data:text/javascript," + encodeURIComponent(`
+  import net from "node:net";
+  const connect = net.Socket.prototype.connect;
+  net.Socket.prototype.connect = function (...args) {
+    const out = connect.apply(this, args);
+    process.nextTick(() => process.stderr.write("[dial] " + this.localPort + "\\n"));
+    return out;
+  };
+`);
+const reached = (touched, err) => {
+  const dialled = new Set([...err.matchAll(/^\[dial\] (\d+)$/gm)].map((m) => Number(m[1])));
+  return touched.filter((t) => dialled.has(t.peer)).map((t) => t.name);
 };
 
 // A HOP THAT DEMANDS Proxy-Authorization, which is what a corp proxy does.
@@ -78,7 +97,7 @@ async function withRelay(chain, fn, extraEnv = {}) {
                    "CACHE_FIX_UPSTREAM_PROXY", "ALL_PROXY", "all_proxy",
                    "CACHE_FIX_STANDBY", "CACHE_FIX_REQUIRE_HOP"]) delete env[k];
   Object.assign(env, extraEnv);
-  const relay = spawn(process.execPath, [relayPath],
+  const relay = spawn(process.execPath, ["--import", DIAL_TRACE, relayPath],
                       { env, stdio: ["ignore", "ignore", "pipe", carrier._handle.fd] });
   // THE PARENT MUST STOP ACCEPTING once the child has the fd. Both processes are
   // listeners on the same socket, so the kernel gives each connection to
@@ -144,21 +163,26 @@ const connectThrough = (port, target) => new Promise((resolve) => {
 test("refuses rather than dialling direct when CACHE_FIX_REQUIRE_HOP=1", async () => {
   const touched = [];
   const origin = await endpoint("ORIGIN", touched);
+  // A STRANGER: this process connects to the origin and sends nothing.
+  const stranger = net.connect(origin.port, "127.0.0.1");
   const dead = await freePort();
   try {
     await withRelay(`http://127.0.0.1:${dead}`, async ({ port, stderr }) => {
       const reply = await connectThrough(port, `127.0.0.1:${origin.port}`);
       await new Promise((r) => setTimeout(r, 400));
-      assert.deepEqual(touched, [],
+      assert.ok(touched.some((t) => t.peer === stranger.localPort),
+        `premise: the origin never recorded the stranger; touched=${JSON.stringify(touched)}`);
+      assert.deepEqual(reached(touched, stderr()), [],
         `no hop would carry and REQUIRE_HOP=1, yet the relay dialled the origin ` +
         `itself — a session that set that flag just sent its credentials ` +
-        `unproxied. reply=${JSON.stringify(reply)} stderr=${JSON.stringify(stderr().slice(-300))}`);
+        `unproxied. touched=${JSON.stringify(touched)} reply=${JSON.stringify(reply)} ` +
+        `stderr=${JSON.stringify(stderr().slice(-300))}`);
       assert.doesNotMatch(reply, /\s200\s/,
         `the relay told the client the tunnel was established; pin reads a non-200 ` +
         `on this line as "walk past us", which is the behaviour a refusal owes. ` +
         `reply=${JSON.stringify(reply)}`);
     }, { CACHE_FIX_REQUIRE_HOP: "1" });
-  } finally { origin.srv.close(); }
+  } finally { stranger.destroy(); origin.srv.close(); }
 });
 
 // A HOP URL MAY CARRY CREDENTIALS AND WE NEVER SEND THEM.
@@ -271,7 +295,7 @@ test("a refused first hop falls to the SECOND, not straight to a direct dial", a
       assert.match(reply, /^HTTP\/1\.[01] 200\b/,
         `the CONNECT reply while carrying was ${JSON.stringify(reply)} — pin reads ` +
         `anything but 200 here as a refusal and routes around this address`);
-      assert.deepEqual(touched, ["HOP2"],
+      assert.deepEqual(reached(touched, stderr()), ["HOP2"],
         `the second hop was skipped; endpoints touched: ${JSON.stringify(touched)} ` +
         `(ORIGIN means it dialled direct past a hop that would have carried)`);
       assert.match(stderr(), /hop http:\/\/127\.0\.0\.1:\d+ unusable .* trying the next/,
@@ -298,7 +322,7 @@ test("direct is the LAST resort, reached only when no hop will carry", async () 
         `the fall-open state, and a non-200 makes pin route around a working address`);
       // NOT a close. Closing here would trade an invisible fall-open for an
       // invisible outage, on the tunnel that runs when the proxy is down.
-      assert.deepEqual(touched, ["ORIGIN"],
+      assert.deepEqual(reached(touched, stderr()), ["ORIGIN"],
         `no hop would carry and the request did not reach the origin either; ` +
         `endpoints touched: ${JSON.stringify(touched)}`);
       const traced = (stderr().match(/unusable/g) || []).length;
@@ -371,12 +395,12 @@ test("HTTP_PROXY alone is a chain hop, the way it is for the proxy itself", asyn
   try {
     // No fallback list at all: HTTP_PROXY is the ONLY thing naming a hop, which
     // is the whole configuration under test.
-    await withRelay("", async ({ port }) => {
+    await withRelay("", async ({ port, stderr }) => {
       const reply = await connectThrough(port, `127.0.0.1:${origin.port}`);
       await new Promise((r) => setTimeout(r, 300));
       assert.match(reply, /^HTTP\/1\.[01] 200\b/,
         `the CONNECT reply was ${JSON.stringify(reply)}`);
-      assert.deepEqual(touched, ["HOP"],
+      assert.deepEqual(reached(touched, stderr()), ["HOP"],
         `HTTP_PROXY was not treated as a hop; endpoints touched: ${JSON.stringify(touched)} ` +
         `(ORIGIN means the relay went direct past a proxy the live code would have used)`);
     }, { HTTP_PROXY: `http://127.0.0.1:${hop.port}` });
@@ -420,7 +444,7 @@ test("a CONNECT split across TCP segments still routes, and still carries its ho
   try {
     await withRelay(
       `http://${encodeURIComponent("al ice")}:${encodeURIComponent("p@ss:w#rd")}@127.0.0.1:${hop.port}`,
-      async ({ port }) => {
+      async ({ port, stderr }) => {
         const reply = await connectSplit(port, `127.0.0.1:${origin.port}`);
         await new Promise((r) => setTimeout(r, 300));
         assert.match(reply, /^HTTP\/1\.[01] 200\b/,
@@ -429,7 +453,8 @@ test("a CONNECT split across TCP segments still routes, and still carries its ho
           `transport error means it was never parsed as a CONNECT at all`);
         assert.deepEqual(seen, ["Basic " + Buffer.from("al ice:p@ss:w#rd").toString("base64")],
           `the hop saw ${JSON.stringify(seen)}`);
-        assert.deepEqual(touched, [], `the relay dialled the origin directly: ${JSON.stringify(touched)}`);
+        assert.deepEqual(reached(touched, stderr()), [],
+          `the relay dialled the origin directly: ${JSON.stringify(touched)}`);
       });
   } finally { origin.srv.close(); hop.srv.close(); }
 });
