@@ -301,6 +301,7 @@ test("[pipeline #26] every message marker takes the agent's ttl, a system-role o
     // [name, headers, system text, trailing messages, extra body, ttl of every message marker]
     ["create, user", AGENT, sdk, [msg("user", "a")], { thread: { id: "t1" } }, "5m"],
     ["create, system role", AGENT, sdk, [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
+    // Keep after the "create" rows: with no SDK prefix, this one is a subagent only by the agent id they recorded.
     ["continue, system role", AGENT, "billing", [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
     ["no thread, user then system role", AGENT, sdk, [msg("user", "a"), msg("system", "hook")], {}, "5m"],
     ["main thread, system role", {}, SYSTEM_PROMPT, [msg("system", "hook")], {}, "1h"],
