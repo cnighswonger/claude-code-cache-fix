@@ -1023,7 +1023,7 @@ test("the suite derives its parallelism from the machine", () => {
     //
     // So: the expression must BE the bound, whitespace-normalised. That absorbs a
     // reformat and an interior comment, and refuses everything above. It also
-    // pins the two files to the same expression and makes a deliberate change to
+    // pins each file to its expression and makes a deliberate change to
     // it edit this line — the same contract the roster already imposes, and the
     // reason `let` is not in the roster regex: a `let` bound leaves the roster and
     // fails there instead, loudly.
@@ -1033,7 +1033,7 @@ test("the suite derives its parallelism from the machine", () => {
     // computed 2 and two real proxies booted at once — the oversubscription
     // this file's own comment two paragraphs down calls the defect class,
     // while the bound looked derived-from-the-machine to any reader.
-    //   cores  1 2 3 4 8 48
+    //   cores  1 2 3 4 8 48   (uncapped)
     //   max(2) 2 2 2 2 4 24
     //   max(1) 1 1 1 2 4 24     <- differs ONLY at 1-3 cores
     //
