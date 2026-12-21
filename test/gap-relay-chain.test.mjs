@@ -163,14 +163,18 @@ const connectThrough = (port, target) => new Promise((resolve) => {
 test("refuses rather than dialling direct when CACHE_FIX_REQUIRE_HOP=1", async () => {
   const touched = [];
   const origin = await endpoint("ORIGIN", touched);
-  // A STRANGER: this process connects to the origin and sends nothing.
-  const stranger = net.connect(origin.port, "127.0.0.1");
   const dead = await freePort();
   try {
     await withRelay(`http://127.0.0.1:${dead}`, async ({ port, stderr }) => {
       const reply = await connectThrough(port, `127.0.0.1:${origin.port}`);
+      // A STRANGER: this process connects to the origin and sends nothing.
+      const stranger = net.connect(origin.port, "127.0.0.1");
       await new Promise((r) => setTimeout(r, 400));
-      assert.ok(touched.some((t) => t.peer === stranger.localPort),
+      // Read before destroy (undefined after), and destroyed before any
+      // assertion, so a failing one leaves no socket holding the process.
+      const strangerPort = stranger.localPort;
+      stranger.destroy();
+      assert.ok(touched.some((t) => t.peer === strangerPort),
         `premise: the origin never recorded the stranger; touched=${JSON.stringify(touched)}`);
       assert.deepEqual(reached(touched, stderr()), [],
         `no hop would carry and REQUIRE_HOP=1, yet the relay dialled the origin ` +
@@ -182,7 +186,7 @@ test("refuses rather than dialling direct when CACHE_FIX_REQUIRE_HOP=1", async (
         `on this line as "walk past us", which is the behaviour a refusal owes. ` +
         `reply=${JSON.stringify(reply)}`);
     }, { CACHE_FIX_REQUIRE_HOP: "1" });
-  } finally { stranger.destroy(); origin.srv.close(); }
+  } finally { origin.srv.close(); }
 });
 
 // A HOP URL MAY CARRY CREDENTIALS AND WE NEVER SEND THEM.
