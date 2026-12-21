@@ -47,7 +47,7 @@ describe("hop resolution coalescing", () => {
       // five. Without it, "five callers produced 1 probe" is equally the fix
       // working and the counter being blind.
       const { hopAlive } = await import(`../proxy/upstream.mjs?probe=${Date.now()}`);
-      await Promise.all(Array.from({ length: 5 }, () => hopAlive(`http://127.0.0.1:${port}`)));
+      await Promise.all(Array.from({ length: 5 }, () => hopAlive(`http://127.0.0.1:${port}`, 30000)));
       assert.equal(probes, 5,
         `the probe counter saw ${probes} of five direct dials — it is not measuring ` +
         `what this case reads, so every assertion below would be meaningless`);
