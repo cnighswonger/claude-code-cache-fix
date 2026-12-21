@@ -123,6 +123,46 @@ async function freePort() {
 // one and suite-collection.test.mjs records that hypothesis REJECTED.
 const CONCURRENCY = Math.max(1, Math.floor(availableParallelism() / 2));
 
+// One budget for the waits on a holder or proxy coming back, about 3x the
+// slowest recovery measured with 48 cores at load 82 to 158: served 11 to 41 s
+// after the kill, supervised by 49 s, the runner's own loop blocked up to 14 s
+// at once. Shorter waits ran out while the product was recovering. Only a red
+// run ever spends it.
+const RECOVERY_MS = 120_000;
+
+// 200 OR IT IS NOT THE PROXY. The gap relay answers /health too, with a 503
+// and a JSON body of its own, so a readiness loop that took any body finished
+// against the relay that covers a cold start — measured, six cases in this
+// file went red on `JSON.parse(body).status` being undefined, and which ones
+// depended on the race.
+//
+// THE BODY RIDES ALONG ON A FAILURE, because 503 has two authors and the
+// status line cannot tell them apart: the relay says {"carrying":"gap-relay"}
+// and a degraded proxy says {"status":"degraded","failed_extensions":[...]}.
+// Measured on CI run 31137828018 (node 18 only): "cut 6 connection(s) ...
+// ERR:503" named neither, and the case reproduces on no local run — 9 of 9
+// green, 8 of them under saturating load.
+const healthOf = (port) => new Promise((res) => {
+  http.get({ host: "127.0.0.1", port, path: "/health", timeout: 8_000 }, (r) => {
+    let b = ""; r.on("data", (d) => (b += d));
+    r.on("end", () => res(r.statusCode === 200 ? b : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
+  }).on("error", (e) => res(`ERR:${e.code}`));
+});
+
+// Probes until the port serves again, keeping every failure that is a cut.
+async function untilServed(get) {
+  const cut = [];
+  let served = false;
+  const until = Date.now() + RECOVERY_MS;
+  while (!served && Date.now() < until) {
+    const b = await get();
+    if (b.startsWith("ERR:")) { if (classify(b)) cut.push(b); }
+    else served = JSON.parse(b).status === "ok";
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return { served, cut };
+}
+
 describe("held port (CACHE_FIX_HOLD_PORT)", { concurrency: CONCURRENCY }, () => {
 // The default is declared in proxy/config.mjs and repeated in the launcher.
 // If they drift, an unset CACHE_FIX_PROXY_PORT binds one port while callers
@@ -179,24 +219,7 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
                        CACHE_FIX_EXIT_WITH_PARENT: "1", ...extraEnv });
   const launcher = spawn(process.execPath, [launcherPath, subcommand], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((r) => launcher.on("exit", () => r(true)));
-  // 200 OR IT IS NOT THE PROXY. The gap relay answers /health too, with a 503
-  // and a JSON body of its own, so a readiness loop that took any body finished
-  // against the relay that covers a cold start — measured, six cases in this
-  // file went red on `JSON.parse(body).status` being undefined, and which ones
-  // depended on the race.
-  //
-  // THE BODY RIDES ALONG ON A FAILURE, because 503 has two authors and the
-  // status line cannot tell them apart: the relay says {"carrying":"gap-relay"}
-  // and a degraded proxy says {"status":"degraded","failed_extensions":[...]}.
-  // Measured on CI run 31137828018 (node 18 only): "cut 6 connection(s) ...
-  // ERR:503" named neither, and the case reproduces on no local run — 9 of 9
-  // green, 8 of them under saturating load.
-  const get = () => new Promise((res) => {
-    http.get({ host: "127.0.0.1", port, path: "/health", timeout: 8_000 }, (r) => {
-      let b = ""; r.on("data", (d) => (b += d));
-      r.on("end", () => res(r.statusCode === 200 ? b : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
-    }).on("error", (e) => res(`ERR:${e.code}`));
-  });
+  const get = () => healthOf(port);
   // pgrep, never a pid arithmetic shortcut: `process.kill(0, ...)` signals the
   // caller's whole process group — the test runner included — and Number("")
   // and Number(undefined) are both 0.
@@ -330,19 +353,32 @@ it("cuts nothing on the held port while the proxy restarts", async () => {
     // {"status":"degraded","failed_extensions":[…]} means a real proxy came up
     // broken, which is a defect and must stay red. Telling them apart needs the
     // body, which is why the probe carries it.
-    const cut = [];
-    let served = false;
-    const until = Date.now() + 10_000;
-    while (!served && Date.now() < until) {
-      const b = await get();
-      if (b.startsWith("ERR:")) { if (classify(b)) cut.push(b); }
-      else served = JSON.parse(b).status === "ok";
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    const { served, cut } = await untilServed(get);
     assert.ok(cut.length <= 1, `the held port cut ${cut.length} connection(s) during the restart: ` +
       `${[...new Set(cut)].join(", ")}`);
     assert.ok(served, "the proxy never came back on the held port");
   });
+});
+
+// A busy host is late, not down: the successor here comes up only 11 s after
+// the kill, and the wait the case above uses has to see it.
+it("waits out a successor that takes more than 10 s to serve", async () => {
+  await withFakeProxy(
+    'import fs from "node:fs"; import http from "node:http";\n' +
+    'const downUntil = new URL("./down-until", import.meta.url);\n' +
+    'if (fs.existsSync(downUntil) && Date.now() < Number(fs.readFileSync(downUntil))) process.exit(1);\n' +
+    'http.createServer((q, r) => r.end(\'{"status":"ok"}\')).listen({ fd: 3 },\n' +
+    '  () => process.stdout.write("proxy listening on 127.0.0.1:0\\n"));\n',
+    async ({ launcher, port, serverFile }) => {
+      const get = () => healthOf(port);
+      assert.ok((await untilServed(get)).served, "the stand-in never came up behind the holder");
+      const kid = Number(execFileSync("pgrep", ["-P", String(launcher.pid)], { encoding: "utf8" })
+        .trim().split("\n").find((q) => /scratch-fake-server-/.test(cmdOf(q))));
+      assert.ok(kid > 1, "no stand-in to kill, so this measures nothing");
+      writeFileSync(join(dirname(serverFile), "down-until"), String(Date.now() + 11_000));
+      process.kill(kid, "SIGKILL");
+      assert.ok((await untilServed(get)).served, "gave up on a proxy that was coming back");
+    });
 });
 
 // NOTHING IS KILLED HERE. The holder and the proxy hold the SAME listening
@@ -888,14 +924,14 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       });
       const first = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       try {
-        const up = Date.now() + 15_000;
+        const up = Date.now() + RECOVERY_MS;
         let body = await get();
         while (body.startsWith("ERR:") && Date.now() < up) body = await get();
         assert.equal(JSON.parse(body).status, "ok", "the holder never came up");
 
         // SIGKILL, the shape a supervisor cannot catch: OOM, container stop, kill -9.
         first.kill("SIGKILL");
-        const healed = Date.now() + 20_000;
+        const healed = Date.now() + RECOVERY_MS;
         let back = false;
         while (!back && Date.now() < healed) {
           await new Promise((r) => setTimeout(r, 200));
@@ -926,7 +962,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
           }
           return false;
         };
-        const byWhen = Date.now() + 25_000;
+        const byWhen = Date.now() + RECOVERY_MS;
         let supervised = false;
         while (!supervised && Date.now() < byWhen) {
           await new Promise((r) => setTimeout(r, 300));
