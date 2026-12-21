@@ -19,13 +19,20 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
+import dc from "node:diagnostics_channel";
+import { execFileSync } from "node:child_process";
 
 describe("hop resolution coalescing", () => {
   it("dials the chain once for callers that arrive together", async () => {
     let probes = 0;
-    const hop = net.createServer((s) => { probes++; s.destroy(); });
+    const hop = net.createServer((s) => s.destroy());
     await new Promise((r) => hop.listen(0, "127.0.0.1", r));
     const port = hop.address().port;
+    // Count on the dialling side: the server also accepts other processes.
+    const countDial = ({ socket }) => socket.once("connect", () => {
+      if (socket.remotePort === port) probes++;
+    });
+    dc.subscribe("net.client.socket", countDial);
 
     const saved = {};
     for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
@@ -36,35 +43,31 @@ describe("hop resolution coalescing", () => {
     try {
       const { resolveHop } = await import(`../proxy/upstream.mjs?coalesce=${Date.now()}`);
 
-      // SETTLE BEFORE READING. A server's connection handler fires after the
-      // client's own 'connect', so reading the counter straight after the
-      // awaits counts whatever happened to have landed — measured, that read
-      // returned 1 for five DIRECT hopAlive calls, and would have reported the
-      // uncoalesced code as fixed.
-      const settle = () => new Promise((r) => setTimeout(r, 250));
-
       // CONTROL FIRST, on the layer underneath: five direct dials must count
       // five. Without it, "five callers produced 1 probe" is equally the fix
       // working and the counter being blind.
       const { hopAlive } = await import(`../proxy/upstream.mjs?probe=${Date.now()}`);
       await Promise.all(Array.from({ length: 5 }, () => hopAlive(`http://127.0.0.1:${port}`)));
-      await settle();
       assert.equal(probes, 5,
         `the probe counter saw ${probes} of five direct dials — it is not measuring ` +
         `what this case reads, so every assertion below would be meaningless`);
 
       probes = 0;
       await resolveHop(true);
-      await settle();
       assert.equal(probes, 1, `one call produced ${probes} probes — the fixture is not being dialled`);
 
       probes = 0;
+      // Another process dials the port, as anything on a busy host may. It is
+      // not one of our callers' probes; exits non-zero if it cannot connect.
+      execFileSync(process.execPath, ["-e",
+        `require("net").connect(${port}, "127.0.0.1", function () { this.destroy(); })`],
+        { timeout: 30000 });
       await Promise.all(Array.from({ length: 5 }, () => resolveHop(true)));
-      await settle();
       assert.equal(probes, 1,
         `five concurrent callers produced ${probes} probes — they are each walking ` +
         `the chain, so a hop that is already unwell gets one dial per in-flight request`);
     } finally {
+      dc.unsubscribe("net.client.socket", countDial);
       for (const [k, v] of Object.entries(saved)) {
         if (v === undefined) delete process.env[k]; else process.env[k] = v;
       }
