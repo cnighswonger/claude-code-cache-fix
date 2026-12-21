@@ -65,7 +65,7 @@ const DEFAULT_MODELS = [
   "claude-opus-5-6",
   "claude-fable-5-2",
   "claude-sonnet-5-6",
-  "claude-haiku-4-5-20251001",
+  "claude-haiku-5-5",
 ];
 
 async function accessToken() {
