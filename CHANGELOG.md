@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- **`tool-input-normalize` no longer rewrites history for a message-threads client.** Such a client (`anthropic-beta: message-threads-*`) resends the model's own `tool_use.input` bytes, so reordering or dropping keys made the server answer `messages_changed` and write the whole prefix again. The request is now left as sent; clients without threads are normalized as before.
+- **`tool-input-normalize` no longer rewrites history for a message-threads client.** Such a client (`anthropic-beta: message-threads-*`) resends the model's own `tool_use.input` bytes, so reordering or dropping keys made the server answer `messages_changed` and write the whole prefix again. Its tool inputs are now left as sent; clients without threads are normalized as before.
 
 - **A refused fd-3 handover no longer makes the proxy claim it handed the socket on.** `inheritedSocket` was computed from "handover was attempted", not "handover succeeded", so a proxy that was refused fd 3 and fell back to binding its own port still advertised an inherited socket. On `SIGTERM` it then spawned a successor pointed at the same unservable descriptor and exited `75` — telling the supervisor a successor holds the socket — while the port it actually served was released with nobody on it. Exits `0` now, spawns nothing, and leaves no orphan.
 
