@@ -123,12 +123,17 @@ async function freePort() {
 // one and suite-collection.test.mjs records that hypothesis REJECTED.
 const CONCURRENCY = Math.max(1, Math.floor(availableParallelism() / 2));
 
-// One budget for the waits on a holder or proxy coming back, about 3x the
+// One budget for every wait that ends when something good happens (a boot, a
+// recovery, a port freed, a file published, a process gone), about 3x the
 // slowest recovery measured with 48 cores at load 82 to 158: served 11 to 41 s
 // after the kill, supervised by 49 s, the runner's own loop blocked up to 14 s
 // at once. Shorter waits ran out while the product was recovering. Only a red
 // run ever spends it.
 const RECOVERY_MS = 120_000;
+
+// The losing side of a race against an event. unref: a won race leaves no timer
+// holding the file open for the rest of the budget.
+const giveUp = (value) => new Promise((r) => setTimeout(r, RECOVERY_MS, value).unref());
 
 // 200 OR IT IS NOT THE PROXY. The gap relay answers /health too, with a 503
 // and a JSON body of its own, so a readiness loop that took any body finished
@@ -148,6 +153,18 @@ const healthOf = (port) => new Promise((res) => {
     r.on("end", () => res(r.statusCode === 200 ? b : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
   }).on("error", (e) => res(`ERR:${e.code}`));
 });
+
+// Boot: probes until something answers 200, which has to be the proxy.
+async function assertServes(get, never) {
+  const until = Date.now() + RECOVERY_MS;
+  let body = await get();
+  while (body.startsWith("ERR:") && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 20));
+    body = await get();
+  }
+  assert.ok(!body.startsWith("ERR:"), `${never}: ${body}`);
+  assert.equal(JSON.parse(body).status, "ok", never);
+}
 
 // Probes until the port serves again, keeping every failure that is a cut.
 async function untilServed(get) {
@@ -238,10 +255,7 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
     process.kill(pid, "SIGKILL");
   };
   try {
-    const up = Date.now() + 20_000;
-    let body = await get();
-    while (body.startsWith("ERR:") && Date.now() < up) body = await get();
-    assert.equal(JSON.parse(body).status, "ok", "the held port never came up");
+    await assertServes(get, "the held port never came up");
     await fn({ get, killProxy, proxyPid, launcher, exited, port });
   } finally {
     // SIGTERM first: SIGKILL cannot be forwarded, so the proxy would outlive
@@ -367,6 +381,7 @@ it("waits out a successor that takes more than 10 s to serve", async () => {
     'import fs from "node:fs"; import http from "node:http";\n' +
     'const downUntil = new URL("./down-until", import.meta.url);\n' +
     'if (fs.existsSync(downUntil) && Date.now() < Number(fs.readFileSync(downUntil))) process.exit(1);\n' +
+    'const parent = process.ppid; setInterval(() => process.ppid === parent || process.exit(), 500);\n' +
     'http.createServer((q, r) => r.end(\'{"status":"ok"}\')).listen({ fd: 3 },\n' +
     '  () => process.stdout.write("proxy listening on 127.0.0.1:0\\n"));\n',
     async ({ launcher, port, serverFile }) => {
@@ -438,7 +453,7 @@ it("leaks no descriptor when a client aborts", async () => {
     // leak that is real never falls back under the ceiling, so the first
     // reading at-or-under it is the final answer.
     await Promise.all(Array.from({ length: 60 }, () => abort(port)));
-    const settle = Date.now() + 5_000;
+    const settle = Date.now() + RECOVERY_MS;
     while (fds() > before + 5 && Date.now() < settle) await new Promise((r) => setTimeout(r, 50));
     assert.ok(fds() <= before + 5, `descriptors grew ${before} -> ${fds()} over 60 aborted clients`);
     // RETRIED, and parsed only once it is a body. `get()` reports transport
@@ -447,7 +462,7 @@ it("leaks no descriptor when a client aborts", async () => {
     // ECONNRESET here read as a broken test rather than as the thing this line
     // is asking about.
     let after = await get();
-    const by = Date.now() + 5_000;
+    const by = Date.now() + RECOVERY_MS;
     while (after.startsWith("ERR:") && Date.now() < by) {
       await new Promise((r) => setTimeout(r, 200));
       after = await get();
@@ -556,7 +571,7 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "" } = {}) {
 it("gives the port up when the proxy never starts", async () => {
   await withFakeProxy('process.stderr.write("simulated\\n"); process.exit(1);\n',
     async ({ launcher, port, bound, stderr }) => {
-      // 30s, and the number is the cost of FIVE NODE STARTUPS — not of the
+      // The wait is the cost of FIVE NODE STARTUPS, not of the
       // backoff, which the fixture already shrinks to 25ms rungs. Measured:
       // 5,943ms alone, 8,053ms inside the file, against a cap that was 8,000 —
       // so this went red on how many neighbours happened to be running, having
@@ -571,7 +586,7 @@ it("gives the port up when the proxy never starts", async () => {
       // already moved 15 forks off "exit" for exactly this; this one was missed.
       const exited = await Promise.race([
         new Promise((r) => launcher.on("close", () => r(true))),
-        new Promise((r) => setTimeout(() => r(false), 30_000)),
+        giveUp(false),
       ]);
       assert.ok(exited, "the launcher respawned a hopeless proxy forever, holding the port");
       // ANCHORED ON THE FACT, not on the old wording. The launcher used to say
@@ -586,7 +601,7 @@ it("gives the port up when the proxy never starts", async () => {
       // harm: a standby that ignored the release word would hold every port a
       // failed launcher ever touched, forever.
       for (const q of onPort(port)) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
-      const gone = Date.now() + 5_000;
+      const gone = Date.now() + RECOVERY_MS;
       while (await bound() && Date.now() < gone) await new Promise((r) => setTimeout(r, 100));
       assert.equal(await bound(), false, "the port survived SIGHUP, so it can never be reclaimed");
     });
@@ -608,7 +623,7 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
       // Let the one good generation come up, then kill it: every restart now
       // fails. Waited on the FLAG the fake proxy writes, not on a duration —
       // a fixed sleep has to cover the slowest box and still races on it.
-      const started = Date.now() + 15_000;
+      const started = Date.now() + RECOVERY_MS;
       while (!existsSync(flag) && Date.now() < started) await new Promise((r) => setTimeout(r, 20));
       let out = "";
       try { out = execFileSync("pgrep", ["-P", String(launcher.pid)]).toString(); } catch {}
@@ -619,6 +634,7 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
         .find((q) => /scratch-fake-server-/.test(cmdOf(q))));
       assert.ok(Number.isInteger(kid) && kid > 1, "the fake proxy never started, so this measures nothing");
       process.kill(kid, "SIGKILL");
+      const killed = Date.now();
       // Long enough for an UNBACKED-OFF loop to blow the ceiling: at the 25ms
       // base the ladder tops out at 500ms, so ~1.2s admits at most a handful of
       // tries and a spinner would land dozens. Measured both ways below.
@@ -632,7 +648,7 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
       // enough to matter — measured, 2 of 5 whole-file runs went red here on a
       // holder that had not released anything. Retried, so what fails is a port
       // that never comes back.
-      const backUp = Date.now() + 8_000;
+      const backUp = Date.now() + RECOVERY_MS;
       let held = await bound();
       while (!held && Date.now() < backUp) {
         await new Promise((r) => setTimeout(r, 100));
@@ -640,8 +656,12 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
       }
       assert.equal(held, true, "the port was released while sessions were still wired to it");
       // Backed off: an unbounded loop reaches ~40 in this window.
+      // A blocked runner reads late while the ladder goes on adding one try per
+      // 500ms rung, so the ceiling grows with the time that really passed.
       const tries = (stderr().match(/cannot start/g) || []).length;
-      assert.ok(tries <= 10, `respawned ${tries} times in 1.2s — the backoff is not applied`);
+      const elapsed = Date.now() - killed;
+      assert.ok(tries <= 10 + Math.max(0, Math.floor((elapsed - 1_200) / 500)),
+        `respawned ${tries} times in ${elapsed}ms: the backoff is not applied`);
     });
   await rm(flag, { force: true });
 });
@@ -655,7 +675,7 @@ it("stops when signalled between the proxy's death and its respawn", async () =>
     killProxy();
     await new Promise((r) => setTimeout(r, 50));   // inside the restart delay
     launcher.kill("SIGTERM");
-    const stopped = await Promise.race([exited, new Promise((r) => setTimeout(() => r(false), 10_000))]);
+    const stopped = await Promise.race([exited, giveUp(false)]);
     assert.ok(stopped, "the holder ignored SIGTERM and kept the port through a supervisor's stop");
   });
 });
@@ -673,7 +693,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     // for every one of them — the file already documents what that starvation
     // does to its neighbours. Measured: with the loop, "keeps the port and backs
     // off" went red in 2 of 5 whole-file runs on a check its own logic passes.
-    await Promise.race([exited, new Promise((r) => setTimeout(r, 15_000))]);
+    await Promise.race([exited, giveUp()]);
     const free = !listeners(port).length;
     assert.ok(free,
       "SIGHUP left something still listening — the holder went without releasing, " +
@@ -761,7 +781,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         process.kill(first, "SIGTERM");
         // Until a DIFFERENT pid owns the port: waiting a fixed time either
         // races the handover or pads the run.
-        const deadline = Date.now() + 20_000;
+        const deadline = Date.now() + RECOVERY_MS;
         while (proxyPid() === first && Date.now() < deadline)
           await new Promise((r) => setTimeout(r, 50));
         await new Promise((r) => setTimeout(r, 300));   // sample past the swap
@@ -779,10 +799,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     it("holds the port across a proxy death without CACHE_FIX_HOLD_PORT", async () => {
       await withHeldPort(async ({ get, killProxy }) => {
         killProxy();
-        const deadline = Date.now() + 20_000;
-        let body = await get();
-        while (body.startsWith("ERR:") && Date.now() < deadline) body = await get();
-        assert.equal(JSON.parse(body).status, "ok", "the port did not come back under run-service");
+        await assertServes(get, "the port did not come back under run-service");
       }, { subcommand: "run-service", extraEnv: { CACHE_FIX_HOLD_PORT: "" } });
     });
 
@@ -796,7 +813,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       const cfg = mkdtempSync(join(tmpdir(), "ccf-runsvc-"));
       await withHeldPort(async () => {
         const published = join(cfg, "ca-trust.d", "ccf.pem");
-        const deadline = Date.now() + 15_000;
+        const deadline = Date.now() + RECOVERY_MS;
         while (!existsSync(published) && Date.now() < deadline)
           await new Promise((r) => setTimeout(r, 100));
         assert.ok(existsSync(published),
@@ -836,7 +853,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       const holder = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       let kid = 0;
       try {
-        const up = Date.now() + 15_000;
+        const up = Date.now() + RECOVERY_MS;
         while (Date.now() < up) {
           const body = await new Promise((res) => {
             http.get({ host: "127.0.0.1", port, path: "/health", timeout: 3_000 }, (r) => {
@@ -844,13 +861,14 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
             }).on("error", (e) => res(`ERR:${e.code}`));
           });
           if (!body.startsWith("ERR:")) break;
+          await new Promise((r) => setTimeout(r, 20));
         }
         try { kid = Number(execFileSync("pgrep", ["-P", String(holder.pid)]).toString().trim().split("\n")[0]); } catch {}
         assert.ok(kid > 1, "the holder never spawned a proxy, so this measures nothing");
 
         holder.kill("SIGKILL");
         // The child polls for its parent, so give it a beat past that interval.
-        const gone = Date.now() + 10_000;
+        const gone = Date.now() + RECOVERY_MS;
         const alive = () => { try { process.kill(kid, 0); return true; } catch { return false; } };
         while (alive() && Date.now() < gone) await new Promise((r) => setTimeout(r, 100));
         assert.ok(!alive(),
@@ -924,10 +942,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       });
       const first = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       try {
-        const up = Date.now() + RECOVERY_MS;
-        let body = await get();
-        while (body.startsWith("ERR:") && Date.now() < up) body = await get();
-        assert.equal(JSON.parse(body).status, "ok", "the holder never came up");
+        await assertServes(get, "the holder never came up");
 
         // SIGKILL, the shape a supervisor cannot catch: OOM, container stop, kill -9.
         first.kill("SIGKILL");
@@ -1075,10 +1090,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       let warned = "";
       let taker = null;
       try {
-        const up = Date.now() + 15_000;
-        let body = await get();
-        while (body.startsWith("ERR:") && Date.now() < up) body = await get();
-        assert.equal(JSON.parse(body).status, "ok", "nothing served the port");
+        await assertServes(get, "nothing served the port");
 
         // TRAFFIC ACROSS THE TAKEOVER, started before the taker exists — the
         // whole window is between the incumbent letting go and the new child
@@ -1174,11 +1186,11 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // child and measured ~105ms under starvation, so a 100ms poll spends
         // over half its wall clock inside a synchronous spawn — on THIS file's
         // shared event loop, where a neighbour already once missed a 10,000ms
-        // deadline at 10,629ms for exactly that reason. Settle measured 1135ms,
-        // so 10s is 9x headroom and there is nothing to buy with more.
+        // deadline at 10,629ms for exactly that reason. Only a red run spends
+        // the whole budget.
         let kidCount = countProxies();
         let stable = kidCount === 1 ? 1 : 0;
-        const settleBy = Date.now() + 10_000;
+        const settleBy = Date.now() + RECOVERY_MS;
         while (stable < 2 && Date.now() < settleBy) {
           await new Promise((r) => setTimeout(r, 250));
           kidCount = countProxies();
@@ -1187,7 +1199,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // 0 and >1 are DIFFERENT failures and the old message called both a
         // retry storm, which sends the reader at the wrong mechanism.
         assert.equal(kidCount, 1, kidCount === 0
-          ? `the holder supervises no proxy 10s after the takeover — it never spawned one, `
+          ? `the holder supervises no proxy after the takeover: it never spawned one, `
             + `or the one it spawned died`
           : `the holder supervises ${kidCount} proxies and never settled to one; `
             + `a bind retry spawned one per attempt`);
@@ -1280,7 +1292,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
               r.resume(); r.on("end", () => res(r.statusCode));
             }).on("error", (e) => res(e.code));
           });
-          const up = Date.now() + 10_000;
+          const up = Date.now() + RECOVERY_MS;
           while (Date.now() < up && (await get()) !== 200) await new Promise((r) => setTimeout(r, 50));
           assert.equal(await get(), 200, "the stand-in never came up behind the holder");
 
@@ -1859,7 +1871,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // A hang must FAIL, and fail with the timing named.
         const code = await Promise.race([
           new Promise((r) => second.on("exit", (c) => r(c))),
-          new Promise((r) => setTimeout(() => r("HUNG"), 20_000)),
+          giveUp("HUNG"),
         ]);
         try { second.kill("SIGKILL"); } catch {}
         assert.equal(code, 0, "a second run-service must exit 0 rather than fail, hang, or fork a rival proxy");
@@ -1899,7 +1911,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       p.stderr.on("data", (d) => { err += d; });
       const code = await Promise.race([
         new Promise((r) => p.on("exit", (c) => r(c))),
-        new Promise((r) => setTimeout(() => r("HUNG"), 25_000)),
+        giveUp("HUNG"),
       ]);
       try { p.kill("SIGKILL"); } catch {}
       assert.equal(code, 1,
@@ -1995,7 +2007,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
               if (p.exitCode !== null) { clearInterval(tick); r(false); }
             }, 100);
           }),
-          new Promise((r) => setTimeout(() => r(false), 25_000)),
+          giveUp(false),
         ]);
         assert.ok(listening,
           `an IPv6 bind never came up. exit=${p.exitCode}, output: ${JSON.stringify(out.slice(0, 300))}`);
@@ -2038,7 +2050,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
             if (m) { clearInterval(tick); r(Number(m[1])); }
           }, 100);
         }),
-        new Promise((r) => setTimeout(() => r(0), 25_000)),
+        giveUp(0),
       ]);
       try {
         assert.ok(bound > 0, `the holder never reported a bound port; stdout: ${JSON.stringify(out.slice(-200))}`);
@@ -2063,7 +2075,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
               if (q) { clearInterval(tick); r(q); }
             }, 100);
           }),
-          new Promise((r) => setTimeout(() => r(0), 15_000)),
+          giveUp(0),
         ]);
         assert.ok(kid, "premise: the holder never spawned a proxy child, so nothing was measured");
         const held = heldPortOf(kid);
@@ -2193,8 +2205,8 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
       return Number.isInteger(p) && p > 1 ? p : 0;
     } catch { return 0; }
   };
-  const settleFor = async (launcher, was, ms) => {
-    const until = Date.now() + ms;
+  const settleFor = async (launcher, was) => {
+    const until = Date.now() + RECOVERY_MS;
     while (Date.now() < until) {
       const now = pidOn(launcher);
       if (now && now !== was) return now;
@@ -2215,8 +2227,8 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // which says nothing about the watcher. Widened rather than left to flake: a
   // working watcher failing under a neighbour's load is a false red, and a
   // broken one still never announces at any window.
-  const saidWithin = async (stderr, ms) => {
-    const until = Date.now() + ms;
+  const saidWithin = async (stderr) => {
+    const until = Date.now() + RECOVERY_MS;
     while (Date.now() < until) {
       if (/source changed/.test(stderr())) return true;
       await new Promise((r) => setTimeout(r, 100));
@@ -2226,17 +2238,17 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 
   it("restarts the proxy onto source whose BYTES changed", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started, so this measures nothing");
       await writeFile(serverFile, serving + "\n// deployed\n");
       // BOTH, in this order: the watcher said it acted, and only THEN is a
       // different process serving. The log alone would pass on a watcher that
       // announces and does nothing; the pid alone counts any restart, including
       // ones this case is not about.
-      assert.ok(await saidWithin(stderr, 30_000),
+      assert.ok(await saidWithin(stderr),
         "the watcher never noticed a deploy that landed on disk. Launcher stderr: " +
         JSON.stringify(stderr().slice(-400)));
-      const after = await settleFor(launcher, before, 8_000);
+      const after = await settleFor(launcher, before);
       assert.notEqual(after, before,
         "a deploy landed on disk and the running proxy kept serving the old bytes — " +
         "the state this exists to end, and the one a human has to notice today");
@@ -2264,19 +2276,19 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // a load story — a starved watcher that gets ONE tick in 30s still announces.
   it("still says a deploy landed when the proxy restarted into it", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started, so this measures nothing");
       // The race made deterministic: the child goes at the moment the new bytes
       // land, so the respawn re-reads the file it is supposed to be announcing.
       try { process.kill(before, "SIGKILL"); } catch { }
       await writeFile(serverFile, serving + "\n// deployed mid-restart\n");
-      assert.ok(await saidWithin(stderr, 30_000),
+      assert.ok(await saidWithin(stderr),
         "a deploy landed while the proxy was restarting and nothing said so. The new " +
         "bytes ARE serving, so nothing is broken for a client — what is gone is the " +
         "only record that the running code changed, on the one host where an " +
         "operator would go looking. Launcher stderr: " +
         JSON.stringify(stderr().slice(-400)));
-      const after = await settleFor(launcher, before, 8_000);
+      const after = await settleFor(launcher, before);
       assert.notEqual(after, 0, "no proxy came back at all after the restart");
     }, { watchMs: 300, selfHeal: "on" });
   });
@@ -2290,10 +2302,10 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // something else is already wrong.
   it("says nothing when a restart picks up the SAME bytes", async () => {
     await withFakeProxy(serving, async ({ launcher, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       try { process.kill(before, "SIGKILL"); } catch { }
-      const after = await settleFor(launcher, before, 8_000);
+      const after = await settleFor(launcher, before);
       assert.ok(after && after !== before,
         "no respawn happened, so this measured nothing — the case needs a real restart");
       await new Promise((r) => setTimeout(r, 1_000));
@@ -2305,7 +2317,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 
   it("leaves a healthy proxy alone when only the mtime moved", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       // `touch` — what rsync -a, a rebuild that reproduces, or a restored backup
       // do. cswap's pin recycled a healthy daemon on exactly this.
@@ -2324,7 +2336,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // identical defect, found from the other side of the same conversation.
   it("honours CACHE_FIX_SELF_HEAL=off", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       await writeFile(serverFile, serving + "\n// operator is editing\n");
       await new Promise((r) => setTimeout(r, 2_000));
@@ -2356,11 +2368,11 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // reached this time through an announcement rather than through a restart.
   it("says nothing on a restart into changed bytes when the watcher is off", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       await writeFile(serverFile, serving + "\n// operator is editing\n");
       try { process.kill(before, "SIGKILL"); } catch { }
-      const after = await settleFor(launcher, before, 8_000);
+      const after = await settleFor(launcher, before);
       assert.ok(after && after !== before,
         "no respawn happened, so this measured nothing — the case needs a real restart");
       await new Promise((r) => setTimeout(r, 1_000));
@@ -2374,7 +2386,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 
   it("is off unless asked for", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       await writeFile(serverFile, serving + "\n// deployed\n");
       await new Promise((r) => setTimeout(r, 2_000));
