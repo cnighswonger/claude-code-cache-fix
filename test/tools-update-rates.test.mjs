@@ -22,15 +22,29 @@ import { parsePricing } from "../tools/update-rates.mjs";
 // pricing-page-2026-10-10.html is the model-pricing <table> of the live page as
 // of 2026-10-10, fetched through the proxy (1135336 bytes, sha256
 // 919f8fcf0e1d280c2a0df977ab7319c0b71d7e110cf9f01f1c2cb074e7e3fa6e) with every
-// other block dropped. It is the newest page, so the checked-in rates.json is
-// compared against it. The older fixtures keep what their pages said: Sonnet
+// other block dropped. The older fixtures keep what their pages said: Sonnet
 // 5.5 cache reads at $0.20/MTok there, $0.10/MTok here.
+//
+// pricing-page-2026-12-21.html is the model-pricing <table> of the live page as
+// of 2026-12-21, fetched with curl (950155 bytes, sha256
+// 158560b7c1267b82f30a71b183fc645fbe3a39b41b28ab13d93b409a96c5fc0e) with every
+// other block dropped. It is the newest page, so the checked-in rates.json is
+// compared against it, and it is the first here with Claude Opus 5.6, Sonnet
+// 5.6 and Fable 5.2: an older page reports only ids it predates as missing.
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const FIXTURE = readFileSync(join(__dirname, "fixtures", "pricing-page-2026-07-27.html"), "utf8");
 const LIVE_0928 = readFileSync(join(__dirname, "fixtures", "pricing-page-2026-09-28.html"), "utf8");
 const LIVE_1010 = readFileSync(join(__dirname, "fixtures", "pricing-page-2026-10-10.html"), "utf8");
 const D1010 = Date.parse("2026-10-10T12:00:00Z");
+const LIVE_1221 = readFileSync(join(__dirname, "fixtures", "pricing-page-2026-12-21.html"), "utf8");
+const D1221 = Date.parse("2026-12-21T12:00:00Z");
+
+// All an older page may report: the required ids that shipped after it.
+const MISSING_LATER = ["claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-6", "claude-sonnet-5-6"]
+  .map((id) => `required model "${id}" missing from the parse`);
+// The 2026-09-28 and 2026-10-10 pages already carry Claude Fable 5.1.
+const MISSING_FROM_0928 = MISSING_LATER.filter((e) => !e.includes('"claude-fable-5-1"'));
 
 // Prices are read in the column order the table's own header names, so every
 // inline table below carries a header row (a table without one yields no rows).
@@ -39,9 +53,9 @@ const HEAD = "<tr><th>Model</th><th>Input</th><th>5m</th><th>1h</th><th>Hits</th
 const AUG = Date.parse("2026-08-15T12:00:00Z"); // introductory Sonnet 5 window
 const SEP = Date.parse("2026-09-15T12:00:00Z"); // standard Sonnet 5 window
 
-test("parses the real pricing page with no validation errors", () => {
+test("parses the real pricing page with no errors but the later ids", () => {
   const { rates, errors } = parsePricing(FIXTURE, AUG);
-  assert.deepEqual(errors, [], "real markup must parse clean");
+  assert.deepEqual(errors, MISSING_LATER, "real markup must parse clean");
   assert.ok(Object.keys(rates).length >= 15, "should price every mapped model on the page");
 });
 
@@ -78,7 +92,7 @@ test("prices Claude Sonnet 5.5 as its own row, not as Claude Sonnet 5's", () => 
 
 test("prices Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Fable 5.1 as their own rows", () => {
   // Footnoted cache reads: 0.05x (Opus 5.6, Sonnet 5.6) and 0.025x (Fable 5.2, 5.1).
-  const { rates, errors } = parsePricing(FIXTURE, SEP);
+  const { rates, errors } = parsePricing(LIVE_1221, D1221);
   assert.deepEqual(errors, []);
   assert.deepEqual(rates["claude-opus-5-6"], { input: 4, output: 20, cache_read: 0.2, cache_write_5m: 5, cache_write_1h: 8 });
   assert.deepEqual(rates["claude-sonnet-5-6"], { input: 2, output: 10, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4 });
@@ -107,17 +121,17 @@ test("Claude Haiku 5.5: a flat row prices to the shipped entry, the live tiered 
 
 // --- column order comes from the header, not from a fixed position ---
 
-test("the two-header-row page of 2026-09-28 parses every required model with no errors", () => {
+test("the two-header-row page of 2026-09-28 parses every required model of its date with no other errors", () => {
   const { rates, errors } = parsePricing(LIVE_0928, Date.parse("2026-09-28T12:00:00Z"));
-  assert.deepEqual(errors, [], "a name-cell tagline must not read as a date qualifier either");
+  assert.deepEqual(errors, MISSING_FROM_0928, "a name-cell tagline must not read as a date qualifier either");
   // Output follows Input on this page; read by position it landed in cache_write_5m.
   assert.deepEqual(rates["claude-opus-5-5"],
     { input: 4, output: 20, cache_read: 0.2, cache_write_5m: 5, cache_write_1h: 8 });
 });
 
-test("the 2026-10-10 page prices Claude Sonnet 5.5 cache reads at $0.10, 0.05x input, with no errors", () => {
+test("the 2026-10-10 page prices Claude Sonnet 5.5 cache reads at $0.10, 0.05x input, with no other errors", () => {
   const { rates, errors } = parsePricing(LIVE_1010, D1010);
-  assert.deepEqual(errors, []);
+  assert.deepEqual(errors, MISSING_FROM_0928);
   assert.deepEqual(rates["claude-sonnet-5-5"],
     { input: 2, output: 10, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4 });
   // From that date the 2026-09-28 page's $0.20 is a stale price, not a 0.1x row to accept.
@@ -161,7 +175,7 @@ test("a date before the dated rows still resolves to exactly one active row", ()
   // rates.json rot. The fail-closed direction is covered by the refusal tests
   // further down.
   const { rates, errors } = parsePricing(FIXTURE, Date.parse("2025-01-01T00:00:00Z"));
-  assert.deepEqual(errors, []);
+  assert.deepEqual(errors, MISSING_LATER);
   assert.equal(rates["claude-sonnet-5"].input, 2, "the through-Aug-2026 row is the active one");
 });
 
@@ -211,7 +225,7 @@ test("a partial parse aborts instead of writing a plausible-looking file", () =>
 test("markup with no parseable rows at all reports every required model missing", () => {
   const { rates, errors } = parsePricing("<html><body><p>pricing moved</p></body></html>", AUG);
   assert.deepEqual(rates, {});
-  assert.equal(errors.length, 13,"one error per required wire id");
+  assert.equal(errors.length, 13, "one error per required wire id");
 });
 
 // --- silent-corruption guards ---
@@ -258,7 +272,7 @@ test("published cent-rounding still passes the multiplier check", () => {
   // Haiku 3.5: input $0.80 → 1.25x = $1.00, 2x = $1.60, 0.1x = $0.08. Exact
   // here, but the epsilon must be wide enough that rounded rows aren't rejected.
   const { rates, errors } = parsePricing(FIXTURE, AUG);
-  assert.deepEqual(errors, []);
+  assert.deepEqual(errors, MISSING_LATER);
   assert.equal(rates["claude-haiku-3-5-20241022"].cache_write_5m, 1);
 });
 
@@ -299,13 +313,15 @@ test("parsing is deterministic for a fixed input and date", () => {
 
 test("checked-in rates.json agrees with the newest page's parse for required models", () => {
   const shipped = JSON.parse(readFileSync(join(__dirname, "..", "tools", "rates.json"), "utf8")).models;
-  const { rates } = parsePricing(LIVE_1010, D1010);
-  for (const id of ["claude-fable-5", "claude-opus-5", "claude-opus-5-5", "claude-opus-4-8", "claude-opus-4-7",
-                    "claude-opus-4-6", "claude-sonnet-5", "claude-sonnet-5-5", "claude-haiku-4-5"]) {
+  const { rates } = parsePricing(LIVE_1221, D1221);
+  // A page with no rows reports every required id, so there is no second list to keep.
+  const required = parsePricing("", D1221).errors.map((e) => /"(.+)"/.exec(e)[1]);
+  assert.equal(required.length, 13);
+  for (const id of required) {
     assert.ok(shipped[id], `rates.json is missing ${id} — the cost lever prices it at zero`);
     const { note, ...s } = shipped[id];
     // Compared as JSON so key order counts: an unchanged page must stay a byte-identical no-op.
-    assert.equal(JSON.stringify(rates[id]), JSON.stringify(s), `rates.json ${id} disagrees with the 2026-10-10 table`);
+    assert.equal(JSON.stringify(rates[id]), JSON.stringify(s), `rates.json ${id} disagrees with the 2026-12-21 table`);
   }
 });
 
