@@ -34,6 +34,19 @@ test("prices a claude-opus-5-5 call from the bundled rates.json", () => {
     "1M input + 1M output + 1M cache-read at Opus 5.5's own rates (4/20/0.2 $ per MTok)");
 });
 
+// A point release must price at its own row, not at the shorter family row the
+// prefix fallback would reach first (1M input + 1M output + 1M cache-read).
+for (const [id, want, rates] of [
+  ["claude-opus-5-6", 24.2, "4/20/0.2"],
+  ["claude-sonnet-5-6", 12.1, "2/10/0.1"],
+  ["claude-fable-5-2", 48.2, "8/40/0.2"],
+  ["claude-fable-5-1", 60.25, "10/50/0.25"],
+]) {
+  test(`prices a ${id} call at its own rates (${rates} $ per MTok)`, () => {
+    assert.equal(costOf(id), want);
+  });
+}
+
 test("prices a claude-sonnet-5-5 call from the bundled rates.json", () => {
   assert.equal(costOf("claude-sonnet-5-5"), 12.1,
     "1M input + 1M output + 1M cache-read at Sonnet 5.5's own rates (2/10/0.1 $ per MTok)");

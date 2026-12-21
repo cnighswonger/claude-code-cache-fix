@@ -52,6 +52,10 @@ test("modelFamily: bare Opus 5, Sonnet 5 and Haiku 5 ids, and the 5.5 point rele
   assert.equal(modelFamily("claude-opus-5-5"), "opus");
   assert.equal(modelFamily("claude-sonnet-5"), "sonnet");
   assert.equal(modelFamily("claude-sonnet-5-5"), "sonnet");
+  assert.equal(modelFamily("claude-opus-5-6"), "opus");
+  assert.equal(modelFamily("claude-sonnet-5-6"), "sonnet");
+  assert.equal(modelFamily("claude-fable-5-2"), "fable");
+  assert.equal(modelFamily("claude-fable-5-1"), "fable");
   assert.equal(modelFamily("claude-haiku-5"), "haiku");
   assert.equal(modelFamily("claude-haiku-5-5"), "haiku");
 });

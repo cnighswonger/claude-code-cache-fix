@@ -76,6 +76,17 @@ test("prices Claude Sonnet 5.5 as its own row, not as Claude Sonnet 5's", () => 
   assert.equal(rates["claude-sonnet-5"].input, 3);
 });
 
+test("prices Claude Opus 5.6, Sonnet 5.6, Fable 5.2 and Fable 5.1 as their own rows", () => {
+  // Footnoted cache reads: 0.05x (Opus 5.6, Sonnet 5.6) and 0.025x (Fable 5.2, 5.1).
+  const { rates, errors } = parsePricing(FIXTURE, SEP);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(rates["claude-opus-5-6"], { input: 4, output: 20, cache_read: 0.2, cache_write_5m: 5, cache_write_1h: 8 });
+  assert.deepEqual(rates["claude-sonnet-5-6"], { input: 2, output: 10, cache_read: 0.1, cache_write_5m: 2.5, cache_write_1h: 4 });
+  assert.deepEqual(rates["claude-fable-5-2"], { input: 8, output: 40, cache_read: 0.2, cache_write_5m: 10, cache_write_1h: 16 });
+  assert.deepEqual(rates["claude-fable-5-1"], { input: 10, output: 50, cache_read: 0.25, cache_write_5m: 12.5, cache_write_1h: 20 });
+  assert.equal(rates["claude-fable-5"].input, 10, "the family row is untouched");
+});
+
 test("Claude Haiku 5.5: a flat row prices to the shipped entry, the live tiered row is not read", () => {
   // The live page tiers Haiku 5.5 (a "for prompts up to 100,000 tokens" price cell, then a nameless
   // continuation row for the over-100K tier), so the parser sees no row and update-rates keeps the
@@ -200,7 +211,7 @@ test("a partial parse aborts instead of writing a plausible-looking file", () =>
 test("markup with no parseable rows at all reports every required model missing", () => {
   const { rates, errors } = parsePricing("<html><body><p>pricing moved</p></body></html>", AUG);
   assert.deepEqual(rates, {});
-  assert.equal(errors.length, 9, "one error per required wire id");
+  assert.equal(errors.length, 13,"one error per required wire id");
 });
 
 // --- silent-corruption guards ---

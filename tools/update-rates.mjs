@@ -42,8 +42,11 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024;
 // unlisted rows are ignored. Keep this in sync as Anthropic ships models — an
 // unmapped new model just won't be priced (fail-open in the breaker).
 const NAME_TO_WIRE = {
+  "Claude Fable 5.2": ["claude-fable-5-2"],
+  "Claude Fable 5.1": ["claude-fable-5-1"],
   "Claude Fable 5": ["claude-fable-5"],
   "Claude Mythos 5": ["claude-mythos-5"],
+  "Claude Opus 5.6": ["claude-opus-5-6"],
   "Claude Opus 5.5": ["claude-opus-5-5"],
   "Claude Opus 5": ["claude-opus-5"],
   "Claude Opus 4.8": ["claude-opus-4-8"],
@@ -52,6 +55,7 @@ const NAME_TO_WIRE = {
   "Claude Opus 4.5": ["claude-opus-4-5-20251101"],
   "Claude Opus 4.1": ["claude-opus-4-1-20250805"],
   "Claude Opus 4": ["claude-opus-4-20250514"],
+  "Claude Sonnet 5.6": ["claude-sonnet-5-6"],
   "Claude Sonnet 5.5": ["claude-sonnet-5-5"],
   "Claude Sonnet 5": ["claude-sonnet-5"],
   "Claude Sonnet 4.6": ["claude-sonnet-4-6"],
@@ -80,13 +84,17 @@ const NAME_TO_WIRE = {
 // normal upstream change.
 const REQUIRED_WIRE_IDS = [
   "claude-fable-5",
+  "claude-fable-5-2",
+  "claude-fable-5-1",
   "claude-opus-5",
   "claude-opus-5-5",
+  "claude-opus-5-6",
   "claude-opus-4-8",
   "claude-opus-4-7",
   "claude-opus-4-6",
   "claude-sonnet-5",
   "claude-sonnet-5-5",
+  "claude-sonnet-5-6",
   "claude-haiku-4-5",
 ];
 
@@ -108,11 +116,16 @@ const MULTIPLIERS = { cache_write_5m: 1.25, cache_write_1h: 2, cache_read: 0.1 }
 const MULTIPLIER_EPSILON = 0.011;
 
 // Per-model cache_read multiplier overrides, for the rare row that documents a
-// different discount than the standard 0.1x (Claude Opus 5.5 prices cache
-// reads at 0.05x input, per the pricing page's footnote). Only the named field
+// different discount than the standard 0.1x (Claude Opus 5.5, Opus 5.6, Sonnet 5.5
+// and Sonnet 5.6 price cache reads at 0.05x input, Claude Fable 5.2 and 5.1 at
+// 0.025x, per the pricing page's footnote). Only the named field
 // on the named wire id is affected; every other row and every other field
 // still goes through the standard MULTIPLIERS check above.
-const CACHE_READ_MULTIPLIER_OVERRIDES = { "claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05 };
+const CACHE_READ_MULTIPLIER_OVERRIDES = {
+  "claude-opus-5-5": 0.05, "claude-sonnet-5-5": 0.05,
+  "claude-opus-5-6": 0.05, "claude-sonnet-5-6": 0.05,
+  "claude-fable-5-2": 0.025, "claude-fable-5-1": 0.025,
+};
 // Sonnet 5.5's cache-read cut ($0.20 → $0.10, Claude Code 2.1.296) is first seen on the
 // 2026-10-10 page. A page dated before that is still read at the standard 0.1x.
 const CACHE_READ_OVERRIDE_SINCE = { "claude-sonnet-5-5": Date.UTC(2026, 9, 10) };
