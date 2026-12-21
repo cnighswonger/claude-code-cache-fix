@@ -47,6 +47,19 @@ test("modelFamily: returns 'unknown' for unmatched / empty / non-string", () => 
   assert.equal(modelFamily(123), "unknown");
 });
 
+test("modelFamily: bare Opus 5, Sonnet 5 and Haiku 5 ids, and the 5.5 point release, classify correctly", () => {
+  assert.equal(modelFamily("claude-opus-5"), "opus");
+  assert.equal(modelFamily("claude-opus-5-5"), "opus");
+  assert.equal(modelFamily("claude-sonnet-5"), "sonnet");
+  assert.equal(modelFamily("claude-sonnet-5-5"), "sonnet");
+  assert.equal(modelFamily("claude-opus-5-6"), "opus");
+  assert.equal(modelFamily("claude-sonnet-5-6"), "sonnet");
+  assert.equal(modelFamily("claude-fable-5-2"), "fable");
+  assert.equal(modelFamily("claude-fable-5-1"), "fable");
+  assert.equal(modelFamily("claude-haiku-5"), "haiku");
+  assert.equal(modelFamily("claude-haiku-5-5"), "haiku");
+});
+
 // --- Back-compat: cache-telemetry re-exports modelFamily ---
 
 test("back-compat: `modelFamily` is also exported from cache-telemetry.mjs (one indirection)", async () => {
