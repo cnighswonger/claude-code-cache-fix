@@ -290,3 +290,36 @@ test("[pipeline #25] no agent-id header, no ttl anywhere → main ttl", async ()
   assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "1h" });
   assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "1h" });
 });
+
+// --- one message ttl per agent, whatever role carries the client's marker ---
+
+test("[pipeline #26] every message marker takes the agent's ttl, a system-role one too", async () => {
+  const sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const cc = () => ({ type: "ephemeral", ttl: "1h" });
+  const msg = (role, text) => ({ role, content: [{ type: "text", text, cache_control: cc() }] });
+  const rows = [
+    // [name, headers, system text, trailing messages, extra body, ttl of every message marker]
+    ["create, user", AGENT, sdk, [msg("user", "a")], { thread: { id: "t1" } }, "5m"],
+    ["create, system role", AGENT, sdk, [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
+    ["continue, system role", AGENT, "billing", [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
+    ["no thread, user then system role", AGENT, sdk, [msg("user", "a"), msg("system", "hook")], {}, "5m"],
+    ["main thread, system role", {}, SYSTEM_PROMPT, [msg("system", "hook")], {}, "1h"],
+  ];
+  await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
+    const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
+    for (const [name, headers, system, tail, extra, want] of rows) {
+      const body = {
+        ...extra,
+        system: [{ type: "text", text: system, cache_control: cc() }],
+        messages: [{ role: "user", content: [{ type: "text", text: "go" }] }, { role: "assistant", content: [{ type: "text", text: "ok" }] }, ...tail],
+      };
+      await runOnRequest({ body, headers, meta: {} }, exts);
+      const markers = (blocks) => blocks.filter((b) => b.cache_control).map((b) => b.cache_control.ttl ?? "5m");
+      const inMessages = body.messages.flatMap((m) => markers(m.content));
+      assert.equal(body.messages.at(-1).content.at(-1).cache_control?.ttl, want, name);
+      assert.deepEqual(inMessages, inMessages.map(() => want), name);
+      const all = [...markers(body.system), ...inMessages];
+      assert.ok(!all.includes("5m") || all.lastIndexOf("1h") < all.indexOf("5m"), `${name}: 5m before 1h: ${all}`);
+    }
+  });
+});

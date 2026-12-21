@@ -255,14 +255,14 @@ function assertNo1hAfter5m(ttls) {
   assert.ok(first5m === -1 || ttls.lastIndexOf("1h") < first5m, `1h after 5m: ${ttls}`);
 }
 
-test("ttl-management: subagent 5m, client 1h on a later assistant block → bare markers before it get 1h", async () => {
+test("ttl-management: subagent 5m, client 1h on a later thinking block → bare markers before it get 1h", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
     const ctx = {
       body: {
         system: [{ type: "text", text: SUBAGENT_PROMPT, cache_control: { type: "ephemeral" } }],
         messages: [
           { role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] },
-          { role: "assistant", content: [{ type: "text", text: "yo", cache_control: { type: "ephemeral", ttl: "1h" } }] },
+          { role: "assistant", content: [{ type: "thinking", thinking: "", signature: "SIG==", cache_control: { type: "ephemeral", ttl: "1h" } }] },
         ],
       },
       headers: {},
@@ -275,7 +275,7 @@ test("ttl-management: subagent 5m, client 1h on a later assistant block → bare
   });
 });
 
-test("ttl-management: 1h before an explicit 5m, bare tail marker → tail keeps 5m (no global 1h-wins)", async () => {
+test("ttl-management: every message marker takes the agent's ttl, an explicit 1h too; system keeps its own", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: undefined }, async (mod) => {
     const ctx = {
       body: {
@@ -292,7 +292,7 @@ test("ttl-management: 1h before an explicit 5m, bare tail marker → tail keeps 
     };
     await mod.onRequest(ctx);
     const ttls = ttlsInOrder(ctx.body);
-    assert.deepEqual(ttls, ["1h", "1h", "5m", "5m"]);
+    assert.deepEqual(ttls, ["1h", "5m", "5m", "5m"]);
     assertNo1hAfter5m(ttls);
   });
 });
