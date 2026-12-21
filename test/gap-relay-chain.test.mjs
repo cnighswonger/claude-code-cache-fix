@@ -52,8 +52,10 @@ const DIAL_TRACE = "data:text/javascript," + encodeURIComponent(`
   };
 `);
 const reached = (touched, err) => {
+  // This guards credentials, so an unknown is not a stranger: it fails or counts.
+  assert.doesNotMatch(err, /^\[dial\] undefined$/m, "the trace could not name the port of a relay dial");
   const dialled = new Set([...err.matchAll(/^\[dial\] (\d+)$/gm)].map((m) => Number(m[1])));
-  return touched.filter((t) => dialled.has(t.peer)).map((t) => t.name);
+  return touched.filter((t) => t.peer === undefined || dialled.has(t.peer)).map((t) => t.name);
 };
 
 // A HOP THAT DEMANDS Proxy-Authorization, which is what a corp proxy does.
