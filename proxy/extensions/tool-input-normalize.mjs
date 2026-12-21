@@ -65,6 +65,8 @@ export default {
 
   async onRequest(ctx) {
     if (!ctx.body.messages || !ctx.body.tools) return;
+    // A message-threads client resends the model's own input bytes; rewriting them gets `messages_changed`.
+    if (ctx.headers?.["anthropic-beta"]?.includes("message-threads-")) return;
     const count = normalizeToolUseInputs(ctx.body);
     if (count > 0) {
       ctx.meta.toolInputNormalizeCount = count;
