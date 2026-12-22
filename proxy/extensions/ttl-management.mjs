@@ -50,7 +50,10 @@ export default {
       if (SUBAGENT_IDS.size > MAX_SUBAGENT_IDS) SUBAGENT_IDS.delete(SUBAGENT_IDS.values().next().value);
     } else if (agentId && SUBAGENT_IDS.has(agentId)) requestType = "subagent";
     // Explicit 1h follows the TTL settings, not the request kind: an agent request (header, or a header-less workflow leg) that names none is a light subagent.
-    if ((agentId || ctx.meta?._workflowAgentId) && ctx.meta?._ttlExplicit1h === false) requestType = "subagent";
+    const hasAgent = agentId || ctx.meta?._workflowAgentId;
+    if (hasAgent && ctx.meta?._ttlExplicit1h === false) requestType = "subagent";
+    // With no agent, an explicit 1h is an SDK client's main session: only its thread create carries the SDK prefix.
+    if (!hasAgent && ctx.meta?._ttlExplicit1h) requestType = "main";
     const ttlValue = requestType === "subagent" ? TTL_SUBAGENT : TTL_MAIN;
 
     if (ttlValue === "none") return;

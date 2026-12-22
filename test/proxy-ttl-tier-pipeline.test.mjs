@@ -291,6 +291,14 @@ test("[pipeline #25] no agent-id header, no ttl anywhere → main ttl", async ()
   assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "1h" });
 });
 
+test("[pipeline #27] no agent-id header, SDK prefix, no ttl anywhere → subagent ttl", async () => {
+  const body = bareBody();
+  body.system[0].text = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const ctx = await loadAndRun(body, { CACHE_FIX_TTL_SUBAGENT: "5m" });
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "5m" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });
+});
+
 // --- one message ttl per agent, whatever role carries the client's marker ---
 
 test("[pipeline #26] every message marker takes the agent's ttl, a system-role one too", async () => {
@@ -305,6 +313,9 @@ test("[pipeline #26] every message marker takes the agent's ttl, a system-role o
     ["continue, system role", AGENT, "billing", [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
     ["no thread, user then system role", AGENT, sdk, [msg("user", "a"), msg("system", "hook")], {}, "5m"],
     ["main thread, system role", {}, SYSTEM_PROMPT, [msg("system", "hook")], {}, "1h"],
+    // No agent id and an explicit 1h: the main session of an SDK client, whose create alone carries the prefix.
+    ["headless create", {}, sdk, [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
+    ["headless continue", {}, "billing", [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
   ];
   await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
     const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
