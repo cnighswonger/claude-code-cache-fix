@@ -11,7 +11,7 @@ import { tmpdir, availableParallelism } from "node:os";
 import { join, dirname } from "node:path";
 
 import { sourceFingerprintSync } from "../proxy/source-fingerprint.mjs";
-import { HOP_ENV, OURS, cmdOf, freePort as takePort, hit, listeners, onPort, verdict } from "./proc-helpers.mjs";
+import { DEAD_HOP, HOP_ENV, OURS, cmdOf, freePort as takePort, hit, listeners, onPort, triesWithin, verdict } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
@@ -45,6 +45,10 @@ const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", 
 // them, so the body is tested before the code.
 const OUTAGE = { REFUSED: "refused", RESET: "reset", DEGRADED: "degraded" };
 function classify(body) {
+  // A BOUNDARY GUARD, NOT A LIVE PATH: every caller now hands this a string. Kept
+  // because this is a shared helper with a history of differently shaped probes,
+  // and the answer to one is "that was a reply, not an outage", not a TypeError.
+  if (typeof body !== "string") return null;
   if (!body.startsWith("ERR:")) return null;
   if (/"carrying"\s*:\s*"gap-relay"/.test(body)) return null;
   if (/"status"\s*:\s*"degraded"/.test(body)) return OUTAGE.DEGRADED;
@@ -145,10 +149,14 @@ const RECOVERY_MS = 120_000;
 // ERR:503" named neither, and the case reproduces on no local run — 9 of 9
 // green, 8 of them under saturating load.
 const healthOf = (port) => new Promise((res) => {
-  http.get({ host: "127.0.0.1", port, path: "/health", timeout: 8_000 }, (r) => {
+  const q = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 8_000 }, (r) => {
     let b = ""; r.on("data", (d) => (b += d));
     r.on("end", () => res(r.statusCode === 200 ? b : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
-  }).on("error", (e) => res(`ERR:${e.code}`));
+    r.on("close", () => res("ERR:ECONNRESET"));
+  });
+  q.on("error", (e) => res(`ERR:${e.code}`));
+  // A listener that never answers must RESOLVE this, not hang it.
+  q.on("timeout", () => { q.destroy(); res("ERR:ETIMEDOUT"); });
 });
 
 // Boot: probes until something answers 200, which has to be the proxy.
@@ -177,7 +185,55 @@ async function untilServed(get) {
   return { served, cut };
 }
 
+describe("classify's input contract", () => {
+  // THE MISMATCH THAT SHIPPED. `classify` keys on an `ERR:` prefix, and one of
+  // its four callers was fed a probe that resolved a bare status NUMBER and a
+  // bare errno STRING. Every classification came back null, so the refusal
+  // count in a case named for counting refusals was provably zero -- and the
+  // only signal was a TypeError, which a `typeof` guard then removed.
+  //
+  // Asserted as a CONTRACT rather than through the outage case, because that
+  // case bounds refusals at <= 2 and cannot go red until three real ones
+  // arrive. Nothing about the shape disagreement needs an outage to observe.
+  it("classifies the ERR: shapes a probe emits, and nothing else", () => {
+    for (const [body, want] of [
+      ["ERR:ECONNREFUSED", OUTAGE.REFUSED],
+      ["ERR:ETIMEDOUT", OUTAGE.REFUSED],
+      ["ERR:ECONNRESET", OUTAGE.RESET],
+      ["ERR:503 {}", OUTAGE.RESET],
+    ]) assert.equal(classify(body), want, `classify(${body})`);
+
+    // THE OTHER HALF, and the one that was actually broken: an unprefixed
+    // value is not classifiable, so a probe resolving one silently empties
+    // every count taken from it.
+    for (const bare of ["ECONNREFUSED", "ETIMEDOUT", "ECONNRESET"])
+      assert.equal(classify(bare), null,
+        `classify(${bare}) must be null -- a probe resolving a bare errno ` +
+        `makes every outage count zero, which reads as "no outages"`);
+  });
+
+  // A DEGRADED BODY IS NOT AN OUTAGE, and it is 503 like a real one -- the
+  // control that keeps the case above from passing on a classify that returned
+  // a truthy value for everything.
+  it("does not count the gap relay's deliberate 503 as an outage", () => {
+    assert.equal(classify('ERR:503 {"carrying":"gap-relay"}'), null);
+    assert.equal(classify('ERR:503 {"status":"degraded"}'), OUTAGE.DEGRADED);
+  });
+});
+
 describe("held port (CACHE_FIX_HOLD_PORT)", { concurrency: CONCURRENCY }, () => {
+
+  // A PROBE ONCE ANSWERED WITH A BARE NUMBER. The forced-kill case's probe
+  // resolved a bare statusCode, its caller handed everything but 200 to classify(), and CI on
+  // Node 22 died with `body.startsWith is not a function`. The probes resolve
+  // strings now; a reply of any other shape is still not an outage.
+  it("classify survives a probe that answers with a status code", () => {
+    assert.equal(classify(502), null, "a status code is a reply, not an outage");
+    assert.equal(classify(200), null);
+    assert.equal(classify("ERR:ECONNREFUSED"), OUTAGE.REFUSED);
+    assert.equal(classify("ECONNRESET"), null, "no ERR: prefix means it is not ours to classify");
+  });
+
 // The default is declared in proxy/config.mjs and repeated in the launcher.
 // If they drift, an unset CACHE_FIX_PROXY_PORT binds one port while callers
 // dial the other.
@@ -209,8 +265,8 @@ it("holds the same default port the proxy would bind, and only when unset", () =
 // held-port tests need all three; `get` answers "ERR:<code> <body>" rather than
 // throwing so a caller can count failures instead of catching them — and the
 // body is what names which of /health's two 503 authors replied.
-async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
-  const port = await freePort();          // a real number: the holder owns the ADVERTISED port
+async function withHeldPort(fn, { subcommand = "server", extraEnv = {}, port: taken } = {}, tries = 3) {
+  const port = taken ?? await freePort();          // a real number: the holder owns the ADVERTISED port
   // Self-heal OFF by default. A proxy whose holder was SIGKILLed spawns a
   // REPLACEMENT holder about a second later, and nothing in a test tracks that
   // grandchild — measured, three leaked per run of this file, reparented to
@@ -233,6 +289,13 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
                        CACHE_FIX_EXIT_WITH_PARENT: "1", ...extraEnv });
   const launcher = spawn(process.execPath, [launcherPath, subcommand], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((r) => launcher.on("exit", () => r(true)));
+  const closed = new Promise((r) => launcher.on("close", r));
+  // WHAT THE LAUNCHER SAID, so a start that fails can name it: the fixture used
+  // to read neither pipe, and a readiness failure then said "ERR:ECONNREFUSED"
+  // for a launcher that had printed exactly why it stopped.
+  let said = "", warned = "";
+  launcher.stdout.on("data", (d) => (said = (said + d).slice(-2_000)));
+  launcher.stderr.on("data", (d) => (warned = (warned + d).slice(-2_000)));
   const get = () => healthOf(port);
   // pgrep, never a pid arithmetic shortcut: `process.kill(0, ...)` signals the
   // caller's whole process group — the test runner included — and Number("")
@@ -251,9 +314,32 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
     assert.ok(pid, "no proxy child to kill, so nothing was restarted");
     process.kill(pid, "SIGKILL");
   };
+  // UP IS AN EVENT, NOT A 20 s WAIT. The launcher says "proxy listening on" and
+  // /health then answers 200; a launcher that EXITS first is never going to, so
+  // that fails at once with what it printed. Only a launcher that stays up and
+  // silent runs into the outer bound, and its message carries the last body.
+  // CI run 37414320731 (node 18): a bare "Unexpected token E in JSON" after
+  // 20 s, the ERR body thrown away by JSON.parse and the launcher's stderr unread.
+  let busy = false;
   try {
-    await assertServes(get, "the held port never came up");
-    await fn({ get, killProxy, proxyPid, launcher, exited, port });
+    const by = Date.now() + RECOVERY_MS;
+    for (;;) {
+      const r = await Promise.race([get(), exited.then(() => null)]);
+      if (r === null) {
+        await Promise.race([closed, new Promise((q) => setTimeout(q, 5_000))]);   // 'exit' can beat the last stderr chunk
+        // A neighbour took the number freePort() let go: take another.
+        busy = tries > 1 && /EADDRINUSE/.test(warned);
+        assert.ok(busy, `the launcher exited before the held port came up. stdout: ${said} stderr: ${warned}`);
+        break;
+      }
+      if (!r.startsWith("ERR:") && /proxy listening on/.test(said)) {
+        assert.match(r, /"status":\s*"ok"/, `a 200 that is not the proxy's: ${r}`);
+        break;
+      }
+      assert.ok(Date.now() < by, `the held port never came up and the launcher is still running; last probe: ${r}. stdout: ${said} stderr: ${warned}`);
+      await new Promise((q) => setTimeout(q, 50));
+    }
+    if (!busy) await fn({ get, killProxy, proxyPid, launcher, exited, port });
   } finally {
     // SIGTERM first: SIGKILL cannot be forwarded, so the proxy would outlive
     // its parent and keep this file's event loop alive on its pipes.
@@ -293,7 +379,24 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
       await new Promise((r) => setTimeout(r, 300));
     }
   }
+  if (busy) return withHeldPort(fn, { subcommand, extraEnv }, tries - 1);
 }
+
+// A NEIGHBOUR CAN TAKE THE NUMBER freePort() LET GO before the launcher binds it.
+// The launcher then exits, which is known at once and says why, and the fixture
+// takes another number. Staged with a listener of our own on the number.
+it("says what the launcher said when it exits before the port is up, and retakes a taken port", async () => {
+  const squatter = net.createServer((c) => c.destroy());
+  await new Promise((r) => squatter.listen(0, "127.0.0.1", r));
+  const taken = squatter.address().port;
+  try {
+    await assert.rejects(withHeldPort(async () => {}, { port: taken }, 1),
+      /exited before the held port came up[\s\S]*EADDRINUSE/);
+    let got;
+    await withHeldPort(async ({ port }) => { got = port; }, { port: taken });
+    assert.ok(got && got !== taken, `the launcher came up on ${got}, the number the neighbour holds`);
+  } finally { squatter.close(); }
+});
 
 // The launcher holds the advertised port and relays, so a proxy that dies
 // never unbinds it — and a client that baked HTTPS_PROXY at exec, for which
@@ -335,6 +438,40 @@ setInterval(() => {}, 1e9);
     try { victim.kill("SIGKILL"); } catch { }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// The forced-kill case's probe. classify() reads strings only: this answers "ok"
+// on a 200, else "ERR:<status> <body>" or "ERR:<code>".
+//
+// RESOLVE on a timeout, never merely fire: `timeout` does not abort the request,
+// so an unhandled one leaves the caller's hammer pending for good. And 15s,
+// because THIS PROCESS stalls, not the server: the file runs its cases
+// concurrently in one process, and a sibling's synchronous lsof/ps
+// (proc-helpers.mjs) blocks its event loop for seconds. Measured under 4
+// concurrent copies of this file: stalls up to 9.7s, so 1s and 3s both
+// red the readiness assert. 15s is 1.5x that; only a real hang gets here.
+const healthGet = (port) => new Promise((res) => {
+  const q = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 15_000 }, (r) => {
+    let b = ""; r.on("data", (d) => (b += d));
+    r.on("end", () => res(r.statusCode === 200 ? "ok" : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
+  });
+  q.on("error", (e) => res(`ERR:${e.code}`));
+  q.on("timeout", () => { q.destroy(); res("ERR:ETIMEDOUT"); });
+});
+
+it("hands classify only strings, and counts a refusal, from the forced-kill probe", async () => {
+  const answer = (status, body) => new Promise((res) => {
+    const srv = http.createServer((q, r) => { r.statusCode = status; r.end(body); });
+    srv.listen(0, "127.0.0.1", () => res(srv));
+  });
+  const gap = await answer(503, '{"carrying":"gap-relay"}');
+  const bad = await answer(502, "bad gateway");
+  const dead = Number(new URL(DEAD_HOP).port);    // below every bind-to-0 number: ECONNREFUSED
+  try {
+    assert.equal(await healthGet(dead).then(classify), OUTAGE.REFUSED, "an unowned port is a refusal");
+    assert.equal(await healthGet(gap.address().port).then(classify), null, "a carrying gap is not an outage");
+    assert.equal(await healthGet(bad.address().port).then(classify), OUTAGE.RESET, "a 502 is a cut");
+  } finally { gap.close(); bad.close(); }
 });
 
 it("cuts nothing on the held port while the proxy restarts", async () => {
@@ -612,7 +749,7 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
   await rm(flag, { force: true });
   await withFakeProxy(
     `import fs from "node:fs"; import net from "node:net";\n` +
-    `if (fs.existsSync(${JSON.stringify(flag)})) { process.stderr.write("cannot start\\n"); process.exit(1); }\n` +
+    `if (fs.existsSync(${JSON.stringify(flag)})) { process.stderr.write("cannot start " + Date.now() + "\\n"); process.exit(1); }\n` +
     `const s = net.createServer((c) => c.end("HTTP/1.1 200 OK\\r\\ncontent-length:2\\r\\n\\r\\nok"));\n` +
     // The flag AFTER the announcement: only a launcher that has that line to
     // read counts this generation as served, however soon it is killed.
@@ -638,8 +775,8 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
         } catch {}
       }
       assert.ok(kid > 1, "the fake proxy never started, so this measures nothing");
+      const killedAt = Date.now();
       process.kill(kid, "SIGKILL");
-      const killed = Date.now();
       // Long enough for an UNBACKED-OFF loop to blow the ceiling: at the 25ms
       // base the ladder tops out at 500ms, so ~1.2s admits at most a handful of
       // tries and a spinner would land dozens. Measured both ways below.
@@ -660,13 +797,12 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
         held = await bound();
       }
       assert.equal(held, true, "the port was released while sessions were still wired to it");
-      // Backed off: an unbounded loop reaches ~40 in this window.
-      // A blocked runner reads late while the ladder goes on adding one try per
-      // 500ms rung, so the ceiling grows with the time that really passed.
-      const tries = (stderr().match(/cannot start/g) || []).length;
-      const elapsed = Date.now() - killed;
-      assert.ok(tries <= 10 + Math.max(0, Math.floor((elapsed - 1_200) / 500)),
-        `respawned ${tries} times in ${elapsed}ms: the backoff is not applied`);
+      // Backed off: an unbounded loop reaches ~40 in this window. Counted by the
+      // stand-in's own stamps, not by when this runner reads its stderr: a read
+      // after a neighbour's lsof stall saw 0 tries (nothing drained yet) or 15
+      // (everything since the kill).
+      const tries = await triesWithin(stderr, killedAt, 1_200, RECOVERY_MS);
+      assert.ok(tries <= 10, `respawned ${tries} times in 1.2s: the backoff is not applied`);
     });
   await rm(flag, { force: true });
 });
@@ -1283,14 +1419,20 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         'if (fd === null) { process.stderr.write("no LISTEN_FDS\\n"); process.exit(1); }\n' +
         's.listen({ fd }, () => process.stdout.write("proxy listening on 127.0.0.1:0\\n"));\n',
         async ({ launcher, port }) => {
-          const get = () => new Promise((res) => {
-            http.get({ host: "127.0.0.1", port, path: "/health", timeout: 3_000 }, (r) => {
-              r.resume(); r.on("end", () => res(r.statusCode));
-            }).on("error", (e) => res(e.code));
-          });
+          // THE SAME SHAPE AS EVERY OTHER PROBE classify() READS. `classify`
+          // reads a BODY and keys on an `ERR:` prefix, so a probe resolving a
+          // bare status number or a bare errno makes every classification null
+          // and the refusal assert below true by construction. Measured on what
+          // this probe can produce: cut=[503,503,ECONNREFUSED,ECONNRESET,
+          // ETIMEDOUT,404] -> classify all null -> refused=[] -> the assert
+          // passes holding three real refusals, in a case named for counting.
+          const get = () => healthGet(port);
           const up = Date.now() + RECOVERY_MS;
-          while (Date.now() < up && (await get()) !== 200) await new Promise((r) => setTimeout(r, 50));
-          assert.equal(await get(), 200, "the stand-in never came up behind the holder");
+          // Assert the loop's last value: a second get() after "ok" is one more
+          // chance to time out on a stall.
+          let v;
+          while (Date.now() < up && (v = await get()) !== "ok") await new Promise((r) => setTimeout(r, 50));
+          assert.equal(v, "ok", "the stand-in never came up behind the holder");
 
           const seen = [];
           const hammer = (async () => {
@@ -1324,7 +1466,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
           }, 250);
           await hammer;
 
-          const cut = seen.filter((c) => c !== 200);
+          // A carrying gap (classify() null) is not a cut.
+          const cut = seen.filter((c) => c !== "ok" && classify(c));
           // A REFUSAL means the address had no owner, and a session that baked
           // HTTPS_PROXY at exec is stranded. The holder exists to make that
           // rare — but on a FORCED kill it cannot make it zero, and asserting
@@ -1905,8 +2048,11 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       const p = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       let err = "";
       p.stderr.on("data", (d) => { err += d; });
+      // "close", not "exit": under load "exit" fires before the child's stderr is
+      // read (measured: err === "" at "exit" in 82 of 120 concurrent copies, the
+      // message there at "close"). "close" waits for the stdio to drain.
       const code = await Promise.race([
-        new Promise((r) => p.on("exit", (c) => r(c))),
+        new Promise((r) => p.on("close", (c) => r(c))),
         new Promise((r) => setTimeout(() => r("HUNG"), 25_000)),
       ]);
       try { p.kill("SIGKILL"); } catch {}
