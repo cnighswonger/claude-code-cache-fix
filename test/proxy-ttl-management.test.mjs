@@ -390,8 +390,8 @@ test("ttl-management: a session refreshed by a prefix request or a continue is n
   });
 });
 
-// --- Claude Code sends an explicit ttl "1h" per its TTL settings, not per request kind; a request with an
-// agent-id header and no explicit 1h is a light subagent whatever its system says ---
+// --- an asked 1h (a 1h marker or the extended-cache-ttl beta) decides first, over the agent id and the SDK line;
+// an agent request that asks none is a subagent ---
 
 const idCtx = (id, explicit1h) => {
   const ctx = continueCtx(id);

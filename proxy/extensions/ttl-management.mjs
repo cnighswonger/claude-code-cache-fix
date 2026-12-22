@@ -34,7 +34,7 @@ function injectTtl(block, ttlParam, overwrite) {
 }
 
 // A thread's continue request drops the SDK prefix from its system, so a session's SDK thread is remembered by session id.
-// shortcut: capped at 1000 ids, the least recently remembered or re-read evicted first; an evicted id's continue reads "main".
+// shortcut: cap 1000 ids, least recently remembered or re-read evicted; after eviction or a proxy restart a continue reads "main".
 // A main thread shares its session id with side calls, so only a thread uses it, and a create with no SDK prefix forgets it.
 const SUBAGENT_SESSIONS = new Set();
 const MAX_SUBAGENT_SESSIONS = 1000;

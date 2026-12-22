@@ -253,7 +253,8 @@ test("[pipeline #22] CACHE_FIX_TTL_MAIN=1h + detected 5m → blocks injected wit
     "auto-detection must upgrade explicit 1h-env to 5m when payload shows 5m markers");
 });
 
-// --- explicit 1h decides nothing by itself: the agent-id header marks a subagent, an explicit 1h keeps main's ttl ---
+// --- an asked 1h (a 1h marker or the extended-cache-ttl beta) decides first, over the agent id and the SDK line;
+// an agent request that asks none is a subagent ---
 
 const bareBody = () => ({
   system: [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } }],
