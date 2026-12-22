@@ -801,7 +801,7 @@ test("install() CLI orchestration: --force overwrites existing service file (lin
 // --- Back-compat: subcommand dispatch must not eat wrapper-mode args ---
 
 // Runs wrapper mode with a stand-in claude that prints what it was handed.
-async function runWrapper(...wrapperArgs) {
+async function runWrapper(wrapperArgs, env = {}) {
   // Write a tiny intercept script so CACHE_FIX_CLAUDE_CMD can be a clean
   // `node <path>` (no embedded spaces in arg payload — the wrapper splits
   // CACHE_FIX_CLAUDE_CMD naively on whitespace).
@@ -818,9 +818,13 @@ async function runWrapper(...wrapperArgs) {
         // Inherited values must not stand in for what the wrapper has to set.
         ANTHROPIC_BASE_URL: "",
         CACHE_FIX_PROXY_PORT: "9801",
+        // The taken-port case holds its port on this address only.
+        CACHE_FIX_PROXY_BIND: "127.0.0.1",
         CACHE_FIX_CLAUDE_CMD: `${process.execPath} ${interceptScript}`,
+        ...env,
       },
-      timeout: 15000,
+      // Well past the launcher's own 10 s ready limit, on a busy host too.
+      timeout: 60000,
     });
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -831,7 +835,7 @@ test("dispatch back-compat: --proxy-port + claude-arg passes through to wrapper 
   // The wrapper really BINDS the port, so any number chosen here can already
   // be taken. 0 lets the OS assign it at bind time, and the URL carries the
   // port the proxy reports.
-  const { stdout } = await runWrapper("--proxy-port", "0", "some-claude-arg", "--another");
+  const { stdout } = await runWrapper(["--proxy-port", "0", "some-claude-arg", "--another"]);
   const match = stdout.match(/INTERCEPT:(\{.*\})/);
   assert.ok(match, `expected wrapper-intercept JSON in stdout; got: ${JSON.stringify(stdout)}`);
   const parsed = JSON.parse(match[1]);
@@ -843,11 +847,23 @@ test("dispatch back-compat: --proxy-port + claude-arg passes through to wrapper 
 test("dispatch back-compat: a taken --proxy-port <N> fails the wrapper", async () => {
   // Port 0 cannot show that a nonzero N is honoured. N is held here for the
   // whole run, so only a wrapper that binds somewhere else can reach claude.
+  // A failed exit does not say which port was tried, so a preload records the
+  // one the forked proxy was given, before that proxy can bind or die.
+  const dir = await newTmp();
+  const recorder = join(dir, "record-port.cjs");
+  const record = join(dir, "proxy-port");
+  await writeFile(
+    recorder,
+    String.raw`if (/proxy[\\/]server\.mjs$/.test(process.argv[1])) require("node:fs").writeFileSync(${JSON.stringify(record)}, process.env.CACHE_FIX_PROXY_PORT);`,
+  );
   const holder = createServer((socket) => socket.destroy());
   await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+  const port = String(holder.address().port);
   try {
     await assert.rejects(
-      runWrapper("--proxy-port", String(holder.address().port), "some-claude-arg"),
+      runWrapper(["--proxy-port", port, "some-claude-arg"], {
+        NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --require ${JSON.stringify(recorder)}`,
+      }),
       (err) => {
         assert.equal(err.killed, false, "a timeout kill is not the expected exit");
         assert.ok(err.code > 0, `wrapper must exit nonzero: ${err.code}`);
@@ -856,8 +872,11 @@ test("dispatch back-compat: a taken --proxy-port <N> fails the wrapper", async (
       },
       "wrapper must not start claude while --proxy-port is taken",
     );
+    const given = await readFile(record, "utf-8").catch(() => "no proxy started");
+    assert.equal(given, port, "the proxy must be given the --proxy-port value");
   } finally {
     holder.close();
+    await rm(dir, { recursive: true, force: true });
   }
 });
 
