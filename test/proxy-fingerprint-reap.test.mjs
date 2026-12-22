@@ -179,39 +179,83 @@ test("a record republished during the port probe is not reaped", async () => {
 // THE TESTS ABOVE ALL RUN LIFTED SOURCE, SO NONE OF THEM CAN SEE WHETHER THE
 // LAUNCHER EVER CALLS IT. Commenting the call out leaves every one of them green.
 // This one spawns the real thing.
-test("a launcher that binds reaps on the way up", { timeout: 30_000 }, async () => {
+//
+// RED HAS TO MEAN THE LAUNCHER DOES NOT REAP. Every port here comes from
+// freePort(), which releases it, so another process can hold it; and a busy host
+// can spend longer than the reap bound just starting node. So the bound starts at
+// the launcher's own record (written once it has bound), any one of several
+// stale records counts, and a launcher that exits before binding is started
+// again on another port.
+test("a launcher that binds reaps on the way up", { timeout: 150_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "ccf-fpreap-e2e-"));
-  let child = null, port = 0;
+  const record = (p) => join(dir, `cache-fix-proxy-${p}.sha256`);
+  const gone = (c) => c.exitCode !== null || c.signalCode !== null;
+  const tick = () => new Promise((r) => setTimeout(r, 200));
+  // Asked by the test itself: the launcher's portFree() is part of what is on trial.
+  const bindable = (p) => new Promise((res) => {
+    const s = net.createServer();
+    s.once("error", () => res(false));
+    s.listen(p, "127.0.0.1", () => s.close(() => res(true)));
+  });
+  const stale = [], ports = [], kids = [];
   try {
-    const stalePort = await freePort();
-    const stale = join(dir, `cache-fix-proxy-${stalePort}.sha256`);
-    writeFileSync(stale, "x");
     const old = Date.now() / 1000 - 30 * 86400;
-    utimesSync(stale, old, old);
+    while (stale.length < 3) {
+      const p = await freePort();
+      if (stale.includes(p)) continue;
+      stale.push(p);
+      writeFileSync(record(p), "x");
+      utimesSync(record(p), old, old);
+    }
 
-    port = await freePort();
     // CLAUDE_CONFIG_DIR with TMPDIR, or the launcher mints its CA in the
     // operator's real ~/.claude and republishes ca-trust.d/ccf.pem — the
     // rendezvous file every sibling component reads — from under a live proxy.
     // CACHE_FIX_FORWARD_PROXY is what asks for that publish, and the reap does
     // not need a CA at all.
-    const env = { ...process.env, TMPDIR: dir, CLAUDE_CONFIG_DIR: dir,
-                  CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_SELF_HEAL: "off" };
+    const env = { ...process.env, TMPDIR: dir, CLAUDE_CONFIG_DIR: dir, CACHE_FIX_SELF_HEAL: "off" };
     for (const k of HOP_ENV) delete env[k];
-    child = spawn(process.execPath, [LAUNCHER, "run-service"], { env, stdio: "ignore" });
 
-    const deadline = Date.now() + 25_000;
-    while (existsSync(stale) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
-    assert.ok(!existsSync(stale),
-              "the launcher bound its port and never reaped — the call is unreachable");
+    let child, port;
+    const upBy = Date.now() + 90_000;
+    for (let start = 1; start <= 3; start++) {
+      do port = await freePort(); while (stale.includes(port) || ports.includes(port));
+      ports.push(port);
+      child = spawn(process.execPath, [LAUNCHER, "run-service"],
+                    { env: { ...env, CACHE_FIX_PROXY_PORT: String(port) }, stdio: ["ignore", "ignore", "pipe"] });
+      kids.push(child);
+      const c = child;
+      c.tail = "";
+      c.stderr.on("data", (d) => { c.tail = (c.tail + d).slice(-2000); });
+      while (!existsSync(record(port)) && !gone(child) && Date.now() < upBy) await tick();
+      if (existsSync(record(port)) || !gone(child)) break;
+    }
+
+    const written = existsSync(record(port));
+    const reaped = () => stale.some((p) => !existsSync(record(p)));
+    const reapBy = Date.now() + 25_000;
+    while (written && !reaped() && !gone(child) && Date.now() < reapBy) await tick();
+
+    if (written && reaped()) return;
+    const free = await Promise.all(stale.map(bindable));
+    const verdict = written && !gone(child) && free.includes(true)
+      ? "the launcher bound its port and never reaped: the call is unreachable"
+      : "no reap was seen";
+    assert.fail(`${verdict}\nown record ${written ? "written" : "not written"}, ` +
+      `exitCode=${child.exitCode} signal=${child.signalCode}, starts=${ports.length}, stale ports: ` +
+      `${stale.map((p, i) => `${p} ${free[i] ? "free" : "taken"}`).join(", ")}\n` +
+      `launcher stderr ends: ${child.tail}`);
   } finally {
     // THE HOLDER IS NOT THE ONLY PROCESS THIS STARTED. run-service spawns a
     // DETACHED standby gap-relay that only stands down for a claimant's SIGHUP,
     // so killing the launcher reparents it to init still holding the port —
-    // measured, one per run. Holder first, then whatever is left on the port,
-    // the order proxy-held-port's own sweep documents.
-    if (child) { try { child.kill("SIGKILL"); } catch { /* already gone */ } }
-    for (const p of onPort(port)) { try { process.kill(Number(p), "SIGKILL"); } catch { /* gone */ } }
+    // measured, one per run. Holders first, then whatever is left on their ports,
+    // the order proxy-held-port's own sweep documents. The stderr pipe is closed
+    // because a survivor that inherited it would keep this file from exiting.
+    for (const c of kids) { c.kill("SIGKILL"); c.stderr.destroy(); }
+    for (const port of ports) {
+      for (const p of onPort(port)) { try { process.kill(Number(p), "SIGKILL"); } catch { /* gone */ } }
+    }
     rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -234,24 +278,24 @@ test("a stale record is removed, and anything a live holder may still own is kep
   try {
     const stalePort = await freePort();
     const stale = join(dir, `cache-fix-proxy-${stalePort}.sha256`);
-    // Fixed numbers, below the ephemeral floor so they cannot collide with the
+    // Fixed numbers, below freePort()'s floor so they cannot collide with the
     // derived one above: none of these four reaches portFree, so only the name
     // has to be distinct.
-    const fresh = join(dir, "cache-fix-proxy-30002.sha256");
+    const fresh = join(dir, "cache-fix-proxy-9002.sha256");
     // A holder that merely lives long: nothing republishes, so its mtime is its
     // launch time and a short gate would reap a live proxy's own record.
-    const longLived = join(dir, "cache-fix-proxy-30003.sha256");
+    const longLived = join(dir, "cache-fix-proxy-9003.sha256");
     // Just inside the gate: pins the number, not merely its sign.
-    const nearGate = join(dir, "cache-fix-proxy-30005.sha256");
+    const nearGate = join(dir, "cache-fix-proxy-9005.sha256");
     // A concurrent launcher's in-flight write. publishFingerprint writes
     // `<record>.<pid>` and renames; that name carries RECORD_PREFIX, so only the
     // suffix check stands between this reaper and someone else's pending rename.
     // Left FRESH, because that is the only state a pending rename is ever in.
-    const inflight = join(dir, "cache-fix-proxy-30006.sha256.99999");
+    const inflight = join(dir, "cache-fix-proxy-9006.sha256.99999");
     // The same name over the gate. A rename pends for microseconds, so at eight
     // days it is a crashed publish -- and the suffix test skips it forever, so
     // nothing in this file or any other ever collects it.
-    const abandoned = join(dir, "cache-fix-proxy-30007.sha256.99998");
+    const abandoned = join(dir, "cache-fix-proxy-9007.sha256.99998");
     // Ends in .sha256 on purpose: with any other suffix endsWith() alone saves
     // it and an empty prefix would pass.
     const alien = join(dir, "cache-fix-ca-scratch-keepme.sha256");
@@ -273,14 +317,14 @@ test("a stale record is removed, and anything a live holder may still own is kep
 
     const left = readdirSync(dir).sort();
     assert.ok(!left.includes(`cache-fix-proxy-${stalePort}.sha256`), `the stale record survived: ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30002.sha256"), `the fresh record was removed: ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30003.sha256"),
+    assert.ok(left.includes("cache-fix-proxy-9002.sha256"), `the fresh record was removed: ${left}`);
+    assert.ok(left.includes("cache-fix-proxy-9003.sha256"),
               `a 3-day-old record was reaped: a holder up that long loses its own record — ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30005.sha256"),
+    assert.ok(left.includes("cache-fix-proxy-9005.sha256"),
               `a 6-day-old record was reaped: the gate is shorter than 7 days — ${left}`);
-    assert.ok(left.includes("cache-fix-proxy-30006.sha256.99999"),
+    assert.ok(left.includes("cache-fix-proxy-9006.sha256.99999"),
               `the reaper took a concurrent launcher's pending write — ${left}`);
-    assert.ok(!left.includes("cache-fix-proxy-30007.sha256.99998"),
+    assert.ok(!left.includes("cache-fix-proxy-9007.sha256.99998"),
               `an eight-day-old <record>.<pid> survived: no reaper anywhere collects it — ${left}`);
     assert.ok(left.includes("cache-fix-ca-scratch-keepme.sha256"),
               `the reaper took a name that is not its own: ${left}`);
