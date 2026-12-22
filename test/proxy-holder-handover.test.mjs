@@ -787,11 +787,11 @@ describe("holder handover (SIGUSR2)", () => {
       // suite-collection's own guard forbids — and it is right: the question is
       // "is something serving this address", and connect() answers it directly
       // instead of through an instrument that is blind in another namespace.
+      // No timer: a connect ends in one of these two, however busy the host is.
       const reachable = await new Promise((res) => {
         const q = net.connect(port, "127.0.0.1");
         q.on("connect", () => { q.destroy(); res(true); });
         q.on("error", () => res(false));
-        setTimeout(() => { q.destroy(); res(false); }, 2_000);
       });
       assert.ok(reachable, `premise: the stand-in is not accepting on ${port}`);
 
