@@ -11,7 +11,7 @@ import { tmpdir, availableParallelism } from "node:os";
 import { join, dirname } from "node:path";
 
 import { sourceFingerprintSync } from "../proxy/source-fingerprint.mjs";
-import { HOP_ENV, OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
+import { HOP_ENV, OURS, armLineage, cmdOf, freePort as takePort, listeners, reapStamped, stamped, sweepTargets } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
@@ -45,6 +45,13 @@ const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", 
 // them, so the body is tested before the code.
 const OUTAGE = { REFUSED: "refused", RESET: "reset", DEGRADED: "degraded" };
 function classify(body) {
+  // A NUMBER IS NOT AN OUTAGE, AND MUST NOT BE A TypeError EITHER. Six of this
+  // file's seven probes resolve `ERR:${e.code}`; the seventh resolves a bare
+  // statusCode on success, and its caller filters out 200 and hands the rest
+  // here. Measured on CI Node 22: one 502 reached this line and the case died
+  // as `body.startsWith is not a function` — a crash where the answer is
+  // simply "that was a reply, not an outage".
+  if (typeof body !== "string") return null;
   if (!body.startsWith("ERR:")) return null;
   if (/"carrying"\s*:\s*"gap-relay"/.test(body)) return null;
   if (/"status"\s*:\s*"degraded"/.test(body)) return OUTAGE.DEGRADED;
@@ -53,6 +60,12 @@ function classify(body) {
 }
 
 const usedPorts = [];
+// A MARKER PER CASE. The cases of this file run side by side in one runner and share its
+// lineage, and freePort() can hand one case a number a sibling has just let go. Every
+// case that sweeps by port gives what it launches its number in CACHE_FIX_TEST_CASE and
+// sweeps through `sweepTargets(ports, caseId)`: what bears that number, nothing else.
+// What the other cases launch is left to the file-level sweeps.
+let caseSeq = 0;
 // The shared allocator plus this file's own cleanup registry — the registry is
 // file-local (its after() hook sweeps it), the allocation is not.
 async function freePort() {
@@ -60,6 +73,20 @@ async function freePort() {
   usedPorts.push(p);
   return p;
 }
+
+// A PORT SWEEP ALONE MISSES PROCESSES. usedPorts only ever catches a port a case
+// HANDED OUT: the "asked for an ephemeral one" case below gets its port back from the kernel
+// via CACHE_FIX_PROXY_PORT=0 and never registers it, so sweepTargets() at the bottom
+// of this file was never even asked about it, and a survivor there (measured:
+// one `bin/gap-relay.mjs` standby, ppid 1, 10s after the runner exited) went
+// unreaped. Stamped by env instead: every spawn in this tree forwards
+// `{...process.env, ...}`, so setting this once, here, before any case spawns
+// anything, marks the whole lineage any case in this file can cause —
+// self-heal successor, standby, or a kernel-picked port nobody registered —
+// regardless of which port it ends up on. armLineage() (proc-helpers.mjs)
+// also installs the synchronous exit-time backstop: `after()` below is async
+// and can be skipped entirely by a crash before the runner reaches teardown.
+armLineage("proxy-held-port");
 
 // Its own file: every case here drives a REAL launcher holding a REAL port, so
 // a mis-signalled pid or a stuck child aborts the whole runner process. Node
@@ -124,6 +151,20 @@ async function freePort() {
 const CONCURRENCY = Math.max(1, Math.floor(availableParallelism() / 2));
 
 describe("held port (CACHE_FIX_HOLD_PORT)", { concurrency: CONCURRENCY }, () => {
+
+  // THE SEVENTH PROBE RESOLVES A NUMBER. Six of this file's probes resolve
+  // `ERR:${e.code}`; the one at the forced-kill case resolves a bare statusCode
+  // on success, and its caller filters out 200 and hands the rest to classify().
+  // A 502 therefore reaches it as a Number. Pinned as a unit case because the
+  // path only opens when a non-200 is actually observed — CI Node 22 saw one and
+  // the case died as `body.startsWith is not a function`, three runners apart
+  // from where it was introduced.
+  it("classify survives a probe that answers with a status code", () => {
+    assert.equal(classify(502), null, "a status code is a reply, not an outage");
+    assert.equal(classify(200), null);
+    assert.equal(classify("ERR:ECONNREFUSED"), OUTAGE.REFUSED);
+    assert.equal(classify("ECONNRESET"), null, "no ERR: prefix means it is not ours to classify");
+  });
 // The default is declared in proxy/config.mjs and repeated in the launcher.
 // If they drift, an unset CACHE_FIX_PROXY_PORT binds one port while callers
 // dial the other.
@@ -157,6 +198,7 @@ it("holds the same default port the proxy would bind, and only when unset", () =
 // body is what names which of /health's two 503 authors replied.
 async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
   const port = await freePort();          // a real number: the holder owns the ADVERTISED port
+  const caseId = ++caseSeq;
   // Self-heal OFF by default. A proxy whose holder was SIGKILLed spawns a
   // REPLACEMENT holder about a second later, and nothing in a test tracks that
   // grandchild — measured, three leaked per run of this file, reparented to
@@ -169,9 +211,9 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
   // measured, an exported WATCH_DEPLOY_MS turns "is off unless asked for"
   // into a failure about the shell rather than about the code.
   const env = { ...process.env };
-  for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_WATCH_DEPLOY_MS", "CACHE_FIX_SELF_HEAL"]) delete env[k];
+  for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_WATCH_DEPLOY_MS"]) delete env[k];
   Object.assign(env, { CACHE_FIX_HOLD_PORT: "on", CACHE_FIX_PROXY_PORT: String(port),
-                       CACHE_FIX_SELF_HEAL: "off",
+                       CACHE_FIX_SELF_HEAL: "off", CACHE_FIX_TEST_CASE: String(caseId),
                        // A SIGKILLed runner runs no cleanup, so ask the holder to
                        // notice and go. Production does the opposite on purpose:
                        // wire.zsh backgrounds it and the shell exits, so ppid 1 is
@@ -219,7 +261,7 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
     let body = await get();
     while (body.startsWith("ERR:") && Date.now() < up) body = await get();
     assert.equal(JSON.parse(body).status, "ok", "the held port never came up");
-    await fn({ get, killProxy, proxyPid, launcher, exited, port });
+    await fn({ get, killProxy, proxyPid, launcher, exited, port, caseId });
   } finally {
     // SIGTERM first: SIGKILL cannot be forwarded, so the proxy would outlive
     // its parent and keep this file's event loop alive on its pipes.
@@ -236,26 +278,15 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
     // SIGHUP, not SIGTERM: SIGTERM is the signal that means "hand the socket on",
     // so it would breed the next successor and this loop would never drain.
     for (let i = 0; i < 5 && !process.env.CCF_TEST_NO_REAP; i++) {
-      const owners = listeners(port);
+      // THROUGH THIS CASE'S MARKER. freePort() can hand a neighbouring file the
+      // same number, so "whoever listens on my port" can be a
+      // NEIGHBOUR's live launcher: measured, reaping by port alone killed the
+      // holder in "gives the port up when the proxy never starts" mid-run, and it
+      // went red having spawned 4 of the 5 proxies it counts. The runner's lineage
+      // does not tell them apart: every case of this file carries it.
+      const owners = sweepTargets([port], caseId);
       if (!owners.length) break;
-      let signalled = 0;
-      for (const o of owners) {
-        const pid = Number(o);
-        if (!Number.isInteger(pid) || pid <= 1) continue;
-        // ONLY an orphan. freePort() hands the same number out again once the
-        // OS recycles it, so "whoever listens on my port" can be a NEIGHBOUR's
-        // live launcher — measured: reaping by port alone killed the holder in
-        // "gives the port up when the proxy never starts" mid-run, and it went
-        // red having spawned 4 of the 5 proxies it counts. A leaked successor is
-        // detached and always reparented to init; every live fixture's process
-        // still has the test runner above it.
-        let ppid = 0;
-        try { ppid = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).trim()); }
-        catch { continue; }
-        if (ppid !== 1) continue;
-        try { process.kill(pid, "SIGHUP"); signalled++; } catch {}
-      }
-      if (!signalled) break;
+      for (const o of owners) { try { process.kill(Number(o), "SIGHUP"); } catch {} }
       await new Promise((r) => setTimeout(r, 300));
     }
   }
@@ -271,7 +302,7 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
 // taking 3000 ephemeral ports collided on 855 of ~2400 distinct ones. node:test
 // runs FILES concurrently in their own processes, so the thing that took our
 // number can be another RUNNER, and several of them listen in-process. Every
-// caller of listeners() in this file turns its result into
+// sweep in this file starts from listeners() and turns what it keeps into
 // `process.kill(pid, "SIGHUP")` — and node's default action for SIGHUP is to
 // terminate, so the neighbour dies with `signal: 'SIGHUP'`, `error: 'test
 // failed'`, and NO CASE FAILING INSIDE IT. That is CI run 32087202771 exactly.
@@ -295,7 +326,7 @@ setInterval(() => {}, 1e9);
     await new Promise((r) => victim.stdout.once("data", r));
     assert.deepEqual(listeners(port), [],
       `listeners() handed back pid ${victim.pid} — a test-runner process that does ` +
-      `nothing but hold the number freePort() let go. Every caller here signals what ` +
+      `nothing but hold the number freePort() let go. Every sweep here starts from what ` +
       `this returns, so that is a whole neighbouring FILE killed by this one.`);
   } finally {
     try { victim.kill("SIGKILL"); } catch { }
@@ -449,6 +480,7 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "" } = {}) {
   await writeFile(copy, readFileSync(launcherPath, "utf8").replace(
     /const SERVER_PATH = .*/, `const SERVER_PATH = ${JSON.stringify(failing)};`));
   const port = await freePort();
+  const caseId = ++caseSeq;
   // The backoff ladder is what these cases measure, and at its 250ms default
   // they measure it by sleeping through it — 22s of the file's runtime. The
   // seam shrinks the RUNGS, not the count, so the shape under assertion (does
@@ -457,6 +489,7 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "" } = {}) {
   for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_WATCH_DEPLOY_MS", "CACHE_FIX_SELF_HEAL"]) delete env[k];
   Object.assign(env, { CACHE_FIX_HOLD_PORT: "on", CACHE_FIX_PROXY_PORT: String(port),
                        CACHE_FIX_RESTART_BASE_MS: "25", CACHE_FIX_SELF_HEAL: selfHeal || "off",
+                       CACHE_FIX_TEST_CASE: String(caseId),
                        ...(watchMs ? { CACHE_FIX_WATCH_DEPLOY_MS: String(watchMs) } : {}) });
   // An ambient LISTEN_FDS sends the launcher down the socket-activation path
   // instead of the holder, and an ambient proxy var routes its own requests
@@ -476,7 +509,7 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "" } = {}) {
     s.listen({ port, host: "127.0.0.1" }, () => s.close(() => r(false)));
   });
   try {
-    await fn({ launcher, port, bound, stderr: () => err, serverFile: failing });
+    await fn({ launcher, port, bound, stderr: () => err, serverFile: failing, caseId });
   } finally {
     // SIGTERM FIRST, and wait for it. SIGKILL cannot be forwarded, so a killed
     // launcher leaves its proxy running — and that grandchild holds the pipes
@@ -499,14 +532,17 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "" } = {}) {
     // ever listened on, and `lsof -sTCP:LISTEN` cannot see it. It becomes
     // visible when it arms, which takes its poll plus its silence window —
     // measured, a single immediate pass left 14 of them alive across one run.
-    for (let i = 0; i < 6; i++) {
-      const held = listeners(port);
-      if (i && !held.length) break;
-      for (const q of held) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
-      await new Promise((r) => setTimeout(r, 600));
+    try {
+      for (let i = 0; i < 6; i++) {
+        const held = sweepTargets([port], caseId);
+        if (i && !held.length) break;
+        for (const q of held) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    } finally {
+      await rm(failDir, { force: true, recursive: true });
+      await rm(copy, { force: true });
     }
-    await rm(failDir, { force: true, recursive: true });
-    await rm(copy, { force: true });
   }
 }
 
@@ -517,7 +553,7 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "" } = {}) {
 // respawning, and the port must still be takeable by anything that asks.
 it("gives the port up when the proxy never starts", async () => {
   await withFakeProxy('process.stderr.write("simulated\\n"); process.exit(1);\n',
-    async ({ launcher, port, bound, stderr }) => {
+    async ({ launcher, port, bound, stderr, caseId }) => {
       // 30s, and the number is the cost of FIVE NODE STARTUPS — not of the
       // backoff, which the fixture already shrinks to 25ms rungs. Measured:
       // 5,943ms alone, 8,053ms inside the file, against a cap that was 8,000 —
@@ -547,7 +583,7 @@ it("gives the port up when the proxy never starts", async () => {
       // AND THE ADDRESS STILL RETIRES, which is the other half of the same
       // harm: a standby that ignored the release word would hold every port a
       // failed launcher ever touched, forever.
-      for (const q of onPort(port)) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
+      for (const q of sweepTargets([port], caseId)) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
       const gone = Date.now() + 5_000;
       while (await bound() && Date.now() < gone) await new Promise((r) => setTimeout(r, 100));
       assert.equal(await bound(), false, "the port survived SIGHUP, so it can never be reclaimed");
@@ -790,7 +826,9 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     // — OOM killer, a container stop, an operator's kill -9.
     it("leaves no orphan when the holder is killed outright", async () => {
       const port = await freePort();
-      const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on" };
+      const caseId = ++caseSeq;
+      const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
+                    CACHE_FIX_TEST_CASE: String(caseId) };
       // SELF_HEAL too: this case MEASURES the self-heal, so an operator who
       // exported the off switch while debugging would turn it into a failure
       // about their shell. WATCH_DEPLOY_MS for the same reason.
@@ -818,6 +856,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         assert.ok(!alive(),
           `the proxy (pid ${kid}) outlived its holder and was reparented — it holds an ` +
           `ephemeral port nothing will reclaim`);
+        kid = 0;   // seen gone: the number is free to be reused, so nothing below may signal it
       } finally {
         try { holder.kill("SIGKILL"); } catch {}
         if (kid > 1) { try { process.kill(kid, "SIGKILL"); } catch {} }
@@ -843,16 +882,17 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // So kill the holder FIRST and only then the listener: with the holder
         // gone there is nothing left to spawn another, and the sweep converges.
         for (let i = 0; i < 60; i++) {
-          const live = listeners(port);
+          const live = sweepTargets([port], caseId);
           if (!live.length) { if (i > 10) break; }
           for (const pid of live) {
-            // The holder is the listener's parent when there is one; killing it
-            // first stops the ladder that would replace what we are about to
-            // kill.
+            // The holder is the listener's parent when it is itself one of `live`;
+            // killing it first stops the ladder that would replace what we are
+            // about to kill. A parent outside `live` is a stranger's launcher or
+            // this runner, and is not ours to signal.
             let parent = 0;
             try { parent = Number(execFileSync("ps", ["-p", pid, "-o", "ppid="],
                     { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim()); } catch {}
-            if (parent > 1) { try { process.kill(parent, "SIGKILL"); } catch {} }
+            if (live.includes(String(parent))) { try { process.kill(parent, "SIGKILL"); } catch {} }
             try { process.kill(Number(pid), "SIGKILL"); } catch {}
           }
           await new Promise((r) => setTimeout(r, 200));
@@ -871,7 +911,9 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     // advertised address before it goes.
     it("puts a new holder back on the port when the old one is killed", async () => {
       const port = await freePort();
-      const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on" };
+      const caseId = ++caseSeq;
+      const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
+                    CACHE_FIX_TEST_CASE: String(caseId) };
       for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID"]) delete env[k];
       // 200 OR IT IS NOT THE PROXY. A standby relay carrying this address answers
       // /health with a 503 and a JSON body of its own, and a helper that returned
@@ -910,10 +952,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // and every run-service since unable to take it back — the port looked
         // healthy the entire time.
         const ancestry = () => {
-          let pid = 0;
-          try {
-            pid = Number(listeners(port)[0]);
-          } catch { return false; }
+          let pid = Number(listeners(port)[0]);
           for (let hop = 0; Number.isInteger(pid) && pid > 1 && hop < 4; hop++) {
             let line = "";
             try { line = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }); }
@@ -947,11 +986,11 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // has had time to create it.
         await new Promise((r) => setTimeout(r, 2_000));
         for (let i = 0; i < 3; i++) {
-          // THROUGH listeners(), which is where the ours-only predicate lives.
-          // Asking lsof here got the raw answer, and the walk below then sent
-          // SIGTERM to the listener's PARENT — for a stranger that is the node
-          // test runner, so this reached further than the SIGHUP sites did.
-          const owners = listeners(port);
+          // THROUGH sweepTargets() AND THIS CASE'S MARKER: the lineage is every case's.
+          // The walk below sends SIGTERM to the listener's PARENT, and only when
+          // that parent is itself one of `owners`: for a stranger it is the node
+          // test runner, so this reaches further than the SIGHUP sites do.
+          const owners = sweepTargets([port], caseId);
           if (!owners.length) break;               // nobody of ours owns it: done
           for (const o of owners) {
             const pid = Number(o);
@@ -961,7 +1000,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
             let target = pid;
             try { target = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)],
                                                { encoding: "utf8" }).trim()) || pid; } catch {}
-            if (target <= 1) target = pid;
+            if (!owners.includes(String(target))) target = pid;
             try { process.kill(target, "SIGTERM"); } catch {}
           }
           await new Promise((r) => setTimeout(r, 800));
@@ -1019,8 +1058,9 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     // a MaxListenersExceededWarning as the only clue.
     it("supervises exactly one proxy after taking the port over", async () => {
       const port = await freePort();
+      const caseId = ++caseSeq;
       const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
-                    CACHE_FIX_SELF_HEAL: "off" };
+                    CACHE_FIX_SELF_HEAL: "off", CACHE_FIX_TEST_CASE: String(caseId) };
       for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT"]) delete env[k];
       // 200 OR IT IS NOT THE PROXY. A standby relay carrying this address answers
       // /health with a 503 and a JSON body of its own, and a helper that returned
@@ -1179,11 +1219,11 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // has had time to create it.
         await new Promise((r) => setTimeout(r, 2_000));
         for (let i = 0; i < 3; i++) {
-          // THROUGH listeners(), which is where the ours-only predicate lives.
-          // Asking lsof here got the raw answer, and the walk below then sent
-          // SIGTERM to the listener's PARENT — for a stranger that is the node
-          // test runner, so this reached further than the SIGHUP sites did.
-          const owners = listeners(port);
+          // THROUGH sweepTargets() AND THIS CASE'S MARKER: the lineage is every case's.
+          // The walk below sends SIGTERM to the listener's PARENT, and only when
+          // that parent is itself one of `owners`: for a stranger it is the node
+          // test runner, so this reaches further than the SIGHUP sites do.
+          const owners = sweepTargets([port], caseId);
           if (!owners.length) break;               // nobody of ours owns it: done
           for (const o of owners) {
             const pid = Number(o);
@@ -1193,7 +1233,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
             let target = pid;
             try { target = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)],
                                                { encoding: "utf8" }).trim()) || pid; } catch {}
-            if (target <= 1) target = pid;
+            if (!owners.includes(String(target))) target = pid;
             try { process.kill(target, "SIGTERM"); } catch {}
           }
           await new Promise((r) => setTimeout(r, 800));
@@ -1808,8 +1848,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     });
 
     it("exits 0 and starts nothing when a proxy is already serving", async () => {
-      await withHeldPort(async ({ get, port, proxyPid }) => {
-        const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port) };
+      await withHeldPort(async ({ get, port, proxyPid, caseId }) => {
+        const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_TEST_CASE: String(caseId) };
         for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID"]) delete env[k];
         const incumbentPid = proxyPid();
         assert.ok(incumbentPid, "premise: the first run-service must have a proxy to protect");
@@ -1860,7 +1900,10 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       let err = "";
       p.stderr.on("data", (d) => { err += d; });
       const code = await Promise.race([
-        new Promise((r) => p.on("exit", (c) => r(c))),
+        // "close", not "exit": "exit" can fire before the stderr pipe is drained,
+        // which read the message as absent (measured: errlen=0 at exit, 56 at
+        // close 6 ms later).
+        new Promise((r) => p.on("close", (c) => r(c))),
         new Promise((r) => setTimeout(() => r("HUNG"), 25_000)),
       ]);
       try { p.kill("SIGKILL"); } catch {}
@@ -2348,6 +2391,45 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 });
 });
 
+// A STANDBY ON A PORT NOBODY REGISTERED. This case never calls this
+// file's freePort() — CACHE_FIX_PROXY_PORT="0" hands the address back from the
+// kernel, exactly like "hands the BOUND port downstream" above, and a case
+// that never registers its port is invisible to the file-level after() sweep
+// below UNLESS it is found by lineage instead. It deliberately does NOT reap
+// what it leaks: that is the file-level sweep's job, and the point of this
+// case is to prove the sweep does it, not to do it twice. SIGKILL, not SIGHUP,
+// because closeStandby() only runs on SIGHUP by design (see forward() in the
+// launcher) — a plain kill leaves the standby up every time, not on a timing
+// race, so this reproduces deterministically. Recorded to
+// LEAK_PROBE_FILE, read by the harness AFTER this whole file's process exits
+// (i.e. after after() has had its turn), which is the only vantage point that
+// can tell whether the sweep actually ran.
+it("leaves a standby for the file-level sweep to find, on a port it never registered", async () => {
+  if (!process.env.LEAK_PROBE_FILE) return;   // only meaningful under the harness below
+  const lineage = process.env.CACHE_FIX_TEST_LINEAGE;
+  const env = { ...process.env, CACHE_FIX_PROXY_PORT: "0" };
+  for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID"]) delete env[k];
+  const holder = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "ignore"] });
+  let out = "";
+  holder.stdout.on("data", (d) => { out += d; });
+  const up = Date.now() + 15_000;
+  while (!/listening on/.test(out) && Date.now() < up) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(/listening on/.test(out), "the holder never bound a port — this measures nothing");
+  const untilRelay = Date.now() + 5_000;
+  let relays = [];
+  while (!relays.length && Date.now() < untilRelay) {
+    relays = stamped(lineage).filter((p) => /gap-relay\.mjs/.test(cmdOf(p)));
+    if (!relays.length) await new Promise((r) => setTimeout(r, 200));
+  }
+  assert.ok(relays.length, "the holder never opened a standby — this measures nothing");
+  // The lineage rides along with the pids: a harness that only has the pids
+  // can do no better than a blind kill, and a recycled pid must still pass
+  // the marker+OURS filter before anything signals it.
+  writeFileSync(process.env.LEAK_PROBE_FILE, `${lineage}\n${relays.join(",")}`);
+  holder.kill("SIGKILL");        // bypasses every handler, including closeStandby()
+  await new Promise((r) => setTimeout(r, 500));
+});
+
 // ONE SWEEP FOR THE FILE, over the ports it handed out and nobody else's. A
 // standby relay outlives a holder that was killed rather than released — that
 // is the point of it — and while it has not armed yet it holds a socket nobody
@@ -2355,14 +2437,22 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 // instead would reach into a neighbouring file's live fixture, since node runs
 // test files concurrently in their own processes.
 after(async () => {
-  for (let i = 0; i < 6; i++) {
-    let any = false;
-    for (const port of usedPorts) {
-      for (const q of onPort(port)) {
+  try {
+    for (let i = 0; i < 6; i++) {
+      let any = false;
+      for (const q of sweepTargets(usedPorts)) {
         try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
       }
+      if (!any && i) break;
+      await new Promise((r) => setTimeout(r, 700));
     }
-    if (!any && i) break;
-    await new Promise((r) => setTimeout(r, 700));
+  } finally {
+    // A SECOND SWEEP, BY LINEAGE RATHER THAN BY PORT: the "asked for
+    // an ephemeral one" case gets its bound port back from the kernel and never
+    // registers it in usedPorts, so the loop above never asks sweepTargets() about it
+    // and a standby it left behind (measured: one, ppid 1, 10s after this file's
+    // runner exited) was never swept. stamped() finds the whole lineage this
+    // file caused by env marker instead, whatever port it landed on.
+    await reapStamped(process.env.CACHE_FIX_TEST_LINEAGE);
   }
 });

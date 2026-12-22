@@ -10,7 +10,7 @@
 // mutation-checked; it needed isolating, not deleting.
 //
 // node gives each FILE its own process, which is the whole mechanism.
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
@@ -18,11 +18,15 @@ import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { OURS, cmdOf, freePort, listeners } from "./proc-helpers.mjs";
+import { OURS, armLineage, cmdOf, freePort, reapStamped, sweepTargets } from "./proc-helpers.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const launcherPath = join(here, "..", "bin", "claude-via-proxy.mjs");
 const serverPath = join(here, "..", "proxy", "server.mjs");
+// A standby or successor is detached and can outlive a case's own cleanup, so
+// this file also reaps by lineage: proc-helpers.mjs's armLineage()/reapStamped().
+const lineage = armLineage("proxy-shutdown-once");
+after(async () => { await reapStamped(lineage); });
 
 const probe = (port) => new Promise((res) => {
   const r = http.get({ host: "127.0.0.1", port, path: "/health", agent: false, timeout: 8_000 },
@@ -71,7 +75,7 @@ describe("shutdown runs once per stop", () => {
       assert.equal(body, "ok", "the holder never came up, so nothing was measured");
 
       // The proxy CHILD, which is what a control-group signal reaches directly.
-      const kid = listeners(port)
+      const kid = sweepTargets([port])
         .map(Number)
         .find((q) => /server\.mjs/.test(cmdOf(q)));
       assert.ok(kid, "premise: there must be a proxy child to signal");
@@ -109,12 +113,9 @@ describe("shutdown runs once per stop", () => {
       // SIGHUP, not SIGTERM: SIGHUP is the signal that GIVES THE ADDRESS AWAY,
       // so the standby lets go of the socket instead of sitting on the port.
       for (let i = 0; i < 6; i++) {
-        const held = listeners(port);
+        const held = sweepTargets([port]);
         if (!held.length) break;
-        for (const q of held) {
-          const pid = Number(q);
-          if (Number.isInteger(pid) && pid > 1) { try { process.kill(pid, "SIGHUP"); } catch { } }
-        }
+        for (const q of held) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
         await new Promise((r) => setTimeout(r, 500));
       }
     }

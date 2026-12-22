@@ -22,7 +22,7 @@
 // mode, and the holder through BOTH of its dispatch doors — `server` with
 // CACHE_FIX_HOLD_PORT=on was the one an earlier fix missed while the other
 // passed, so a single holder row would have called that fixed.
-import { describe, it } from "node:test";
+import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
 import { spawn } from "node:child_process";
@@ -31,18 +31,46 @@ import { withDeadline } from "./child-deadline.mjs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
+import { armLineage, cmdOf, reapStamped, sweepTargets } from "./proc-helpers.mjs";
+
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+// REAPED BY LINEAGE TOO. `reap()` below kills the holder's own process GROUP, but
+// openStandby() (bin/claude-via-proxy.mjs) spawns its standby `detached:
+// true` too — Node's detach starts a NEW session, so the standby is never IN
+// that group, and a SIGKILLed holder never runs closeStandby() either. The
+// two `run-service`/`server` cases just past this point are exactly the door
+// that leaves one behind (measured: two `bin/gap-relay.mjs`, ppid 1,
+// STANDBY_PARENT already dead, after a whole-suite run).
+const lineage = armLineage("stdio-epipe-survival");
 const reap = (p) => { try { process.kill(-p.pid, "SIGKILL"); } catch {} try { p.kill("SIGKILL"); } catch {} };
 const cleanEnv = () => {
   const env = { ...process.env };
   for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
                    "ALL_PROXY", "all_proxy", "CACHE_FIX_UPSTREAM_PROXY", "CACHE_FIX_REQUIRE_HOP",
                    "CACHE_FIX_STANDBY", "LISTEN_FDS", "LISTEN_PID"]) delete env[k];
+  // ASSIGNED, not deleted: the self-heal tick in proxy/server.mjs gates on
+  // `!== "off"`, so an absent var reads as self-heal ON. A delete only clears an
+  // ambient value: where the shell already had CACHE_FIX_SELF_HEAL=off, deleting
+  // it would turn self-heal back ON, the opposite of this file's premise.
+  Object.assign(env, { CACHE_FIX_SELF_HEAL: "off" });
   return env;
 };
 const settle = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe("a dead stdio reader does not kill the port's process", () => {
+  // Pins the assignment in cleanEnv(): "off" has to survive a shell that already
+  // exported it, which is where a delete would turn self-heal ON.
+  it("cleanEnv() forces self-heal off even when the ambient shell already set it off", () => {
+    const had = "CACHE_FIX_SELF_HEAL" in process.env;
+    const prior = process.env.CACHE_FIX_SELF_HEAL;
+    process.env.CACHE_FIX_SELF_HEAL = "off";
+    try {
+      assert.equal(cleanEnv().CACHE_FIX_SELF_HEAL, "off");
+    } finally {
+      if (had) process.env.CACHE_FIX_SELF_HEAL = prior; else delete process.env.CACHE_FIX_SELF_HEAL;
+    }
+  });
+
   // The relay is the last line of defence: if it dies the address is gone. It
   // needs a REAL socket on fd 3 — handed a pipe it exits 1 by design, which
   // would read as "killed by EPIPE" and prove nothing.
@@ -157,18 +185,20 @@ describe("a dead stdio reader does not kill the port's process", () => {
       holder.stderr.destroy();                    // nothing reads its pipes now
       // Kill the proxy child: the holder logs the restart, which is the write.
       const port = Number(/listening on [\d.]+:(\d+)/.exec(out)[1]);
-      // BOUNDED: `lsof` walks the process table, and this file exists because
-      // of a machine whose process table was in trouble. An unbounded wait here
-      // hangs the whole run instead of failing — the suite's own static guard
-      // caught this one, which is the guard doing exactly its job.
-      const listeners = spawn("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { stdio: ["ignore", "pipe", "ignore"] });
-      let pids = ""; listeners.stdout.on("data", (d) => (pids += d));
-      await withDeadline(new Promise((r) => listeners.on("exit", r)), 10_000, listeners,
-                         "lsof never returned while looking for the proxy child");
-      for (const pid of pids.trim().split("\n").map(Number).filter((n) => n > 1 && n !== holder.pid)) {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
+      // A NEIGHBOUR ON THE SAME NUMBER, on the other loopback address. It is not
+      // the holder's, so what follows must leave it alone.
+      const neighbour = spawn(process.execPath,
+        ["-e", `require("net").createServer().listen(${port}, "::1", () => console.log("up"))`],
+        { stdio: ["ignore", "pipe", "ignore"] });
+      t.after(() => neighbour.kill("SIGKILL"));
+      await withDeadline(new Promise((r) => neighbour.stdout.once("data", r)), 10_000, neighbour,
+                         "the neighbour stand-in never listened");
+      const kid = sweepTargets([port]).find((q) => /server\.mjs/.test(cmdOf(q)));
+      assert.ok(kid, "premise: no proxy child of the holder on its port, so nothing restarts and nothing is written");
+      process.kill(Number(kid), "SIGKILL");
       await settle(1500);
+      assert.equal(neighbour.signalCode, null,
+        `the case sent ${neighbour.signalCode} to a process that only shares the holder's port number`);
       assert.equal(holder.exitCode, null,
         `the holder exited ${holder.exitCode} after its log reader went away. It is ` +
         `the process whose entire job is to put the proxy back, and it died writing ` +
@@ -192,3 +222,9 @@ describe("a dead stdio reader does not kill the port's process", () => {
 // does this holder have", which is a number on the machine, not a shape in the
 // source. `openStandby` states the same identity rule twenty lines below and had
 // always followed it; this is the sibling that was missed in the same sweep.
+
+// ONE SWEEP FOR THE FILE, by lineage: this file had none before, so a standby
+// `reap()`'s process-group kill cannot reach (detached: true starts a new
+// session) rode past every case's own cleanup. See proc-helpers.mjs's
+// armLineage()/reapStamped().
+after(async () => { await reapStamped(lineage); });
