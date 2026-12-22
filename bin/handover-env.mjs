@@ -19,10 +19,11 @@ import { claudeHome } from "../proxy/claude-home.mjs";
 //
 // ABSENCE MEANS INHERIT, NEVER UNSET. There is no syntax here that removes a
 // key, and what deleting a line leaves depends on how its value got in. A swap or
-// a restart put it only in that proxy, so the next spawn is without it. A SIGUSR2
-// put it into a holder's own env, where it is sticky across every later handover.
-// So turn a switch off by its own off value (`CACHE_FIX_REQUEST_CAPTURE=0`), not
-// by removing the line.
+// a restart put it only in that proxy, so the next spawn is without it, unless the
+// holder dies first: that proxy then starts the new holder with its own env (the
+// self-heal). That, like a SIGUSR2, puts it into a holder's env, sticky across
+// every later handover. So turn a switch off by its own off value
+// (`CACHE_FIX_REQUEST_CAPTURE=0`), not by removing the line.
 //
 // Own module: the launcher is an executable, so importing it runs the CLI.
 // Parsed by hand, not util.parseEnv: measured undefined on node 18, which
