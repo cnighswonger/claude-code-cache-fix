@@ -10,6 +10,10 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { getRegistry } from "../proxy/pipeline.mjs";
 import { startProxy } from "../proxy/server.mjs";
 
 // Non-compact on purpose: a JSON.parse/stringify round trip would change it.
@@ -100,5 +104,32 @@ describe("apiKeyHelper credit-balance 400 is answered as 401", () => {
     const res = await ask(200, OK_200, HELPER);
     assert.equal(res.status, 200);
     assert.equal(res.body.toString(), OK_200);
+  });
+
+  it("helper pair + a credit 400 that is not JSON -> 401, body byte-identical", async () => {
+    const body = "Your credit balance is too low to access the Anthropic API.\n";
+    const res = await ask(400, body, HELPER);
+    assert.equal(res.status, 401);
+    assert.equal(res.body.toString(), body);
+  });
+
+  // Last: loading an empty directory empties the process-wide registry.
+  describe("with no extension loaded", () => {
+    let emptyDir;
+
+    before(async () => {
+      emptyDir = await mkdtemp(join(tmpdir(), "no-extensions-"));
+      await handle.close();
+      handle = await startProxy({ port: 0, watch: false, extensionsDir: emptyDir });
+    });
+
+    after(() => rm(emptyDir, { recursive: true }));
+
+    it("helper pair + credit 400 -> 401, body byte-identical", async () => {
+      assert.equal(getRegistry().length, 0);
+      const res = await ask(400, CREDIT_BODY, HELPER);
+      assert.equal(res.status, 401);
+      assert.equal(res.body.toString(), CREDIT_BODY);
+    });
   });
 });
