@@ -342,52 +342,50 @@ test("ttl-management: a subagent's continue request (no SDK prefix, same agent i
   });
 });
 
-test("ttl-management: a derived workflow id, set on both requests by hand, keys the remembered class", async () => {
+test("ttl-management: a derived workflow id with an explicit 1h keeps the main ttl", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
     for (const make of [fullCtx, continueCtx]) {
       const ctx = make(undefined);
       ctx.meta._workflowAgentId = { id: "wf-thread", parentId: null, source: "cache_fix_derived" };
       ctx.meta._ttlExplicit1h = true;
       await mod.onRequest(ctx);
-      assert.deepEqual(ttlsInOrder(ctx.body), ["5m", "5m"]);
+      assert.deepEqual(ttlsInOrder(ctx.body), ["1h", "1h"]);
     }
   });
 });
 
-test("ttl-management: an agent id never seen with the SDK prefix, or no id at all, stays main", async () => {
-  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
-    await mod.onRequest(fullCtx("agent-a")); // another id is remembered as subagent
-    for (const id of ["teammate-b", undefined]) {
-      const ctx = continueCtx(id);
-      await mod.onRequest(ctx);
-      assert.deepEqual(ttlsInOrder(ctx.body), ["1h", "1h"], `id=${id}`);
-    }
-  });
+test("ttl-management: an agent id is a subagent by itself; a request with no id and no SDK prefix stays main", async () => {
+  await assertSessionTtls([
+    ["agent id never seen with the SDK prefix", continueCtx("teammate-b"), "5m"],
+    ["no id", continueCtx(undefined), "1h"],
+  ]);
 });
 
-test("ttl-management: the remembered subagent ids are bounded, oldest evicted first", async () => {
+test("ttl-management: the remembered subagent sessions are bounded, oldest evicted first", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
-    for (let i = 0; i <= 1000; i++) await mod.onRequest(fullCtx(`agent-${i}`));
-    const oldest = continueCtx("agent-0");
-    const newest = continueCtx("agent-1000");
+    for (let i = 0; i <= 1000; i++) await mod.onRequest(sessionCtx(fullCtx, "create", false, `session-${i}`));
+    const oldest = sessionCtx(continueCtx, "continue", false, "session-0");
+    const newest = sessionCtx(continueCtx, "continue", false, "session-1000");
     await mod.onRequest(oldest);
     await mod.onRequest(newest);
-    assert.deepEqual(ttlsInOrder(oldest.body), ["1h", "1h"], "oldest id was evicted");
-    assert.deepEqual(ttlsInOrder(newest.body), ["5m", "5m"], "newest id is still remembered");
+    assert.deepEqual(ttlsInOrder(oldest.body), ["1h", "1h"], "oldest session was evicted");
+    assert.deepEqual(ttlsInOrder(newest.body), ["5m", "5m"], "newest session is still remembered");
   });
 });
 
-test("ttl-management: an id refreshed by a prefix request or a continue is not the first evicted", async () => {
+test("ttl-management: a session refreshed by a prefix request or a continue is not the first evicted", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
-    for (const id of ["by-prefix", "by-continue"]) await mod.onRequest(fullCtx(id));
-    for (let i = 0; i < 998; i++) await mod.onRequest(fullCtx(`before-${i}`));
-    await mod.onRequest(fullCtx("by-prefix"));
-    await mod.onRequest(continueCtx("by-continue"));
-    for (let i = 0; i < 998; i++) await mod.onRequest(fullCtx(`after-${i}`));
-    for (const id of ["by-prefix", "by-continue"]) {
-      const ctx = continueCtx(id);
+    const create = (sid) => mod.onRequest(sessionCtx(fullCtx, "create", false, sid));
+    const resume = (sid) => sessionCtx(continueCtx, "continue", false, sid);
+    for (const sid of ["by-prefix", "by-continue"]) await create(sid);
+    for (let i = 0; i < 998; i++) await create(`before-${i}`);
+    await create("by-prefix");
+    await mod.onRequest(resume("by-continue"));
+    for (let i = 0; i < 998; i++) await create(`after-${i}`);
+    for (const sid of ["by-prefix", "by-continue"]) {
+      const ctx = resume(sid);
       await mod.onRequest(ctx);
-      assert.deepEqual(ttlsInOrder(ctx.body), ["5m", "5m"], id);
+      assert.deepEqual(ttlsInOrder(ctx.body), ["5m", "5m"], sid);
     }
   });
 });
@@ -438,7 +436,7 @@ test("ttl-management: agent-id header with an explicit 1h keeps the main ttl", a
 
 test("ttl-management: no agent-id header and no explicit 1h (a -p first turn) keeps the main ttl; detect absent too", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
-    for (const ctx of [idCtx(undefined, false), idCtx("light-2")]) {
+    for (const ctx of [idCtx(undefined, false), idCtx(undefined)]) {
       await mod.onRequest(ctx);
       assert.deepEqual(ttlsInOrder(ctx.body), ["1h", "1h"]);
     }
@@ -447,9 +445,9 @@ test("ttl-management: no agent-id header and no explicit 1h (a -p first turn) ke
 
 // --- with no agent id, the main thread shares its session id with whatever else its session sends ---
 
-const sessionCtx = (make, threadType, explicit1h = false) => {
+const sessionCtx = (make, threadType, explicit1h = false, sessionId = "shared") => {
   const ctx = make(undefined);
-  ctx.headers = { "x-claude-code-session-id": "shared" };
+  ctx.headers = { "x-claude-code-session-id": sessionId };
   ctx.meta._ttlExplicit1h = explicit1h;
   if (threadType) ctx.body.thread = { type: threadType };
   return ctx;
@@ -479,7 +477,7 @@ test("ttl-management: a side call with no thread does not turn its session's hea
   ]);
 });
 
-test("ttl-management: an agent id keeps its class on a later create without the SDK prefix", async () => {
+test("ttl-management: an agent id stays a subagent on a later create without the SDK prefix", async () => {
   const create = (make) => {
     const ctx = make("agent-a");
     ctx.body.thread = { type: "create" };
@@ -496,5 +494,50 @@ test("ttl-management: a create without the SDK prefix starts a main thread in a 
     ["prefix create", sessionCtx(fullCtx, "create"), "5m"],
     ["main create", sessionCtx(continueCtx, "create"), "1h"],
     ["main continue", sessionCtx(continueCtx, "continue"), "1h"],
+  ]);
+});
+
+// --- an asked 1h (a 1h marker, or the beta that asks for one) decides first; with none, an SDK session or agent is a subagent ---
+
+const STEP_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+const INTERACTIVE_PROMPT = "You are Claude Code, Anthropic's official CLI for Claude.";
+
+const withPrompt = (ctx, text) => {
+  ctx.body.system[0].text = text;
+  return ctx;
+};
+const asks1h = (ctx) => {
+  ctx.meta._ttlExplicit1h = true;
+  return ctx;
+};
+const withBeta = (ctx) => {
+  ctx.headers["anthropic-beta"] = "oauth-2025-04-20,extended-cache-ttl-2025-04-11";
+  return ctx;
+};
+
+test("ttl-management: a bare SDK session under the Claude Code first line keeps the subagent ttl; a bare interactive request does not", async () => {
+  await assertSessionTtls([
+    ["create", withPrompt(sessionCtx(fullCtx, "create"), STEP_PROMPT), "5m"],
+    ["continue", sessionCtx(continueCtx, "continue"), "5m"],
+    ["interactive", withPrompt(fullCtx(), INTERACTIVE_PROMPT), "1h"],
+  ]);
+});
+
+test("ttl-management: an agent's request that asks 1h keeps it, under the SDK first line and after a bare one", async () => {
+  await assertSessionTtls([
+    ["create", asks1h(fullCtx("asks-1h")), "1h"],
+    ["continue", asks1h(continueCtx("asks-1h")), "1h"],
+    ["bare", fullCtx("asks-1h"), "5m"],
+    ["asks 1h after the bare one", asks1h(continueCtx("asks-1h")), "1h"],
+  ]);
+});
+
+test("ttl-management: a bare request with the 1h beta header gets the main ttl and is not remembered", async () => {
+  await assertSessionTtls([
+    ["agent, SDK line", withBeta(fullCtx("beta-agent")), "1h"],
+    ["agent, Claude Code SDK line", withBeta(withPrompt(fullCtx("beta-agent"), STEP_PROMPT)), "1h"],
+    ["no agent, Claude Code SDK line", withBeta(withPrompt(fullCtx(), STEP_PROMPT)), "1h"],
+    ["no agent, SDK line create", withBeta(sessionCtx(fullCtx, "create")), "1h"],
+    ["continue without it", sessionCtx(continueCtx, "continue"), "1h"],
   ]);
 });

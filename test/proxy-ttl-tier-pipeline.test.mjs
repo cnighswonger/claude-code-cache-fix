@@ -321,19 +321,20 @@ test("[pipeline #28] a session with no agent id keeps its create's ttl on its co
 
 test("[pipeline #26] every message marker takes the agent's ttl, a system-role one too", async () => {
   const sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
-  const cc = () => ({ type: "ephemeral", ttl: "1h" });
-  const msg = (role, text) => ({ role, content: [{ type: "text", text, cache_control: cc() }] });
+  const cc = () => ({ type: "ephemeral" });
+  const msg = (role, text, cache_control = cc()) => ({ role, content: [{ type: "text", text, cache_control }] });
+  const asks1h = () => msg("system", "hook", { type: "ephemeral", ttl: "1h" });
   const rows = [
     // [name, headers, system text, trailing messages, extra body, ttl of every message marker]
     ["create, user", AGENT, sdk, [msg("user", "a")], { thread: { id: "t1" } }, "5m"],
     ["create, system role", AGENT, sdk, [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
-    // Keep after the "create" rows: with no SDK prefix, this one is a subagent only by the agent id they recorded.
+    // With no SDK prefix, the agent id alone makes this one a subagent.
     ["continue, system role", AGENT, "billing", [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
     ["no thread, user then system role", AGENT, sdk, [msg("user", "a"), msg("system", "hook")], {}, "5m"],
     ["main thread, system role", {}, SYSTEM_PROMPT, [msg("system", "hook")], {}, "1h"],
     // No agent id and an explicit 1h: the main session of an SDK client, whose create alone carries the prefix.
-    ["headless create", { "x-claude-code-session-id": "headless-1h" }, sdk, [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
-    ["headless continue", { "x-claude-code-session-id": "headless-1h" }, "billing", [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
+    ["headless create", { "x-claude-code-session-id": "headless-1h" }, sdk, [asks1h()], { thread: { id: "t2" } }, "1h"],
+    ["headless continue", { "x-claude-code-session-id": "headless-1h" }, "billing", [asks1h()], { thread: { id: "t2" } }, "1h"],
   ];
   await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
     const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
@@ -350,6 +351,31 @@ test("[pipeline #26] every message marker takes the agent's ttl, a system-role o
       assert.deepEqual(inMessages, inMessages.map(() => want), name);
       const all = [...markers(body.system), ...inMessages];
       assert.ok(!all.includes("5m") || all.lastIndexOf("1h") < all.indexOf("5m"), `${name}: 5m before 1h: ${all}`);
+    }
+  });
+});
+
+test("[pipeline #29] a bare SDK session takes the subagent ttl and an agent that asks 1h keeps it, create and continue", async () => {
+  const step = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+  const sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const cc = (ttl) => ({ type: "ephemeral", ...(ttl && { ttl }) });
+  const body = (type, system, ttl) => ({
+    thread: { type },
+    system: [{ type: "text", text: system, cache_control: cc(ttl) }],
+    messages: [{ role: "user", content: [{ type: "text", text: "Run the step", cache_control: cc(ttl) }] }],
+  });
+  const session = { "x-claude-code-session-id": "bare-step" };
+  await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
+    const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
+    for (const [name, sent, headers, want] of [
+      ["bare create", body("create", step), session, "5m"],
+      ["bare continue", body("continue", "billing"), session, "5m"],
+      ["asks 1h create", body("create", sdk, "1h"), AGENT, "1h"],
+      ["asks 1h continue", body("continue", "billing", "1h"), AGENT, "1h"],
+    ]) {
+      await runOnRequest({ body: sent, headers, meta: {} }, exts);
+      assert.equal(sent.system[0].cache_control.ttl, want, name);
+      assert.equal(sent.messages[0].content.at(-1).cache_control.ttl, want, name);
     }
   });
 });

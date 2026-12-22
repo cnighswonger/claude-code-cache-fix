@@ -2,12 +2,16 @@ import { resolveSessionId } from "./cache-telemetry.mjs";
 
 const TTL_MAIN = (process.env.CACHE_FIX_TTL_MAIN || "1h").toLowerCase();
 const TTL_SUBAGENT = (process.env.CACHE_FIX_TTL_SUBAGENT || "1h").toLowerCase();
-const AGENT_SDK_PREFIX = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+// First system line of an Agent SDK request. A headless `claude -p` run carries the second one.
+const AGENT_SDK_PREFIXES = [
+  "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+  "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.",
+];
 
 function detectRequestType(system) {
   if (!Array.isArray(system)) return "main";
   const isSubagent = system.some(
-    (b) => b?.type === "text" && typeof b.text === "string" && b.text.startsWith(AGENT_SDK_PREFIX)
+    (b) => b?.type === "text" && typeof b.text === "string" && AGENT_SDK_PREFIXES.some((p) => b.text.startsWith(p))
   );
   return isSubagent ? "subagent" : "main";
 }
@@ -29,12 +33,11 @@ function injectTtl(block, ttlParam, overwrite) {
   return block;
 }
 
-// A thread's continue request drops the SDK prefix from its system, so a subagent's class is remembered by agent id,
-// else derived workflow id, else session id. A derived id needs its marker in the system prompt, so a real continue of such a leg has none.
+// A thread's continue request drops the SDK prefix from its system, so a session's SDK thread is remembered by session id.
 // shortcut: capped at 1000 ids, the least recently remembered or re-read evicted first; an evicted id's continue reads "main".
 // A main thread shares its session id with side calls, so only a thread uses it, and a create with no SDK prefix forgets it.
-const SUBAGENT_IDS = new Set();
-const MAX_SUBAGENT_IDS = 1000;
+const SUBAGENT_SESSIONS = new Set();
+const MAX_SUBAGENT_SESSIONS = 1000;
 
 export { detectRequestType, injectTtl };
 
@@ -47,21 +50,18 @@ export default {
     const { body } = ctx;
     if (!body.system) return;
 
-    let requestType = detectRequestType(body.system);
-    const sdkPrefix = requestType === "subagent";
-    const agentId = ctx.headers?.["x-claude-code-agent-id"];
-    const hasAgent = agentId || ctx.meta?._workflowAgentId;
-    const id = agentId || ctx.meta?._workflowAgentId?.id || (body.thread && resolveSessionId(ctx.headers));
-    if (!hasAgent && body.thread?.type === "create" && requestType === "main") SUBAGENT_IDS.delete(id);
-    if (SUBAGENT_IDS.has(id)) requestType = "subagent";
-    // Explicit 1h follows the TTL settings, not the request kind: an agent request (header, or a header-less workflow leg) that names none is a light subagent.
-    if (hasAgent && ctx.meta?._ttlExplicit1h === false) requestType = "subagent";
-    // With no agent, an explicit 1h is an SDK client's main session: only its thread create carries the SDK prefix.
-    if (!hasAgent && ctx.meta?._ttlExplicit1h) requestType = "main";
-    // Only an SDK-prefix request starts the memory: a light agent is classed on each request. delete() moves a known id to the newest.
-    if (id && requestType === "subagent" && (SUBAGENT_IDS.delete(id) || sdkPrefix)) {
-      SUBAGENT_IDS.add(id);
-      if (SUBAGENT_IDS.size > MAX_SUBAGENT_IDS) SUBAGENT_IDS.delete(SUBAGENT_IDS.values().next().value);
+    // An asked 1h (a 1h marker, or the beta that asks for one) is "main" whoever sends it. With none, an agent
+    // (header, or a header-less workflow leg) and an SDK-prefix request are subagents.
+    const asked1h = ctx.meta?._ttlExplicit1h || ctx.headers?.["anthropic-beta"]?.includes("extended-cache-ttl-");
+    const sdkPrefix = detectRequestType(body.system) === "subagent";
+    const agent = ctx.headers?.["x-claude-code-agent-id"] || ctx.meta?._workflowAgentId;
+    const sessionId = !agent && body.thread && resolveSessionId(ctx.headers);
+    if (sessionId && body.thread.type === "create" && !sdkPrefix) SUBAGENT_SESSIONS.delete(sessionId);
+    const requestType = !asked1h && (agent || sdkPrefix || SUBAGENT_SESSIONS.has(sessionId)) ? "subagent" : "main";
+    if (sessionId && requestType === "subagent") {
+      SUBAGENT_SESSIONS.delete(sessionId); // re-adding moves a known id to the newest
+      SUBAGENT_SESSIONS.add(sessionId);
+      if (SUBAGENT_SESSIONS.size > MAX_SUBAGENT_SESSIONS) SUBAGENT_SESSIONS.delete(SUBAGENT_SESSIONS.values().next().value);
     }
     const ttlValue = requestType === "subagent" ? TTL_SUBAGENT : TTL_MAIN;
 
