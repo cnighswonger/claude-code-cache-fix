@@ -11,6 +11,7 @@ import net from "node:net";
 import { EventEmitter } from "node:events";
 import { getSystemErrorName } from "node:util";
 import { bundleUsable, carriesOurCA, salvageBundle } from "./ca-trust.mjs";
+import { handoverEnv, handoverEnvPath } from "./handover-env.mjs";
 import { sourceFingerprintSync } from "../proxy/source-fingerprint.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -978,8 +979,21 @@ function holdPort(rest) {
           // 9901."
           //
           // We are bound to the number, so there is nothing to guess.
-          env: { ...process.env, CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1",
+          env: { ...handoverEnv(process.env), CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1",
                  CACHE_FIX_PROXY_PORT: String(holder._port || port),
+                 // AND THE BIND: the successor ADOPTS this socket, so a bind from
+                 // the file cannot move it but would still relabel _host, and every
+                 // downstream name (HELD_HOST, the proxy child, /health) with it.
+                 CACHE_FIX_PROXY_BIND: bindAddr(),
+                 // AND THE PATH TO THE FILE, or the file moves its own trust
+                 // anchor: a CACHE_FIX_HANDOVER_ENV written there points every
+                 // later handover somewhere else, and since absence means
+                 // inherit, reverting the original file cannot take it back.
+                 CACHE_FIX_HANDOVER_ENV: handoverEnvPath(),
+                 // AND A HOLDER IS NOT A STANDBY. openGap() sheds HOLDER_TREE and
+                 // HELD_BY the same way; this one only became reachable when the
+                 // env above stopped being ours alone.
+                 CACHE_FIX_STANDBY: undefined,
                  CACHE_FIX_EXIT_WITH_PARENT: "0" },
         });
         // WE LEAVE WHEN THE SUCCESSOR EXISTS, not when we have asked for one.
@@ -1228,6 +1242,9 @@ function holdPort(rest) {
           `${spawningHash.slice(0, 12)}); this restart picks it up\n`);
       }
       bootedHash = spawningHash;
+      // Re-read at EVERY proxy spawn (watch swap, restart), not only at a SIGUSR2, and
+      // before closeGap(): a slow read must not sit in the window with nothing accepting.
+      const fileEnv = handoverEnv(process.env);
       // The gap listener must let go before the child can listen on the
       // inherited fd: two handles may BIND one port, but only one may LISTEN —
       // measured, holding it across the spawn gave "socket handover refused
@@ -1266,7 +1283,11 @@ function holdPort(rest) {
         // holder's own lsof probes (which DO honour bindAddr) could not see it
         // either. config.bind also feeds /health's upstream_is_self, so the
         // loop check was answering about an address we do not serve.
-        env: { ...process.env, CACHE_FIX_PROXY_PORT: "0", CACHE_FIX_PROXY_BIND: bindAddr(),
+        // The file's pins repeat the successor's (a self-healed holder inherits this env),
+        // except EXIT_WITH_PARENT: the child keeps this holder's own, never a file's.
+        env: { ...fileEnv, CACHE_FIX_PROXY_PORT: "0", CACHE_FIX_PROXY_BIND: bindAddr(),
+               CACHE_FIX_HANDOVER_ENV: handoverEnvPath(), CACHE_FIX_STANDBY: undefined,
+               CACHE_FIX_EXIT_WITH_PARENT: process.env.CACHE_FIX_EXIT_WITH_PARENT,
                CACHE_FIX_HELD_PORT: String(holder._port || port), CACHE_FIX_HELD_BY: String(process.pid),
                // OUR OWN BYTES, so the holder's version is observable instead of
                // inferred. The proxy already publishes proxy_tree and a checker

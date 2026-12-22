@@ -8,8 +8,9 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { HOP_ENV, OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
@@ -955,6 +956,75 @@ describe("holder handover (SIGUSR2)", () => {
         }
         await new Promise((r) => setTimeout(r, 300));
       }
+    }
+  });
+});
+
+// THE HANDOVER FILE IS READ AT EVERY PROXY SPAWN, not only at a SIGUSR2: a setting a
+// deploy writes there must land when the deploy watcher swaps the proxy first (the
+// reload then finds the trees equal and sends nothing). /proc, so linux only.
+describe("a proxy the holder spawns itself", () => {
+  it("takes its CACHE_FIX_* settings from the handover file on a watch swap", { skip: !existsSync("/proc") }, async () => {
+    const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+    let pkg, holder;
+    try {
+      pkg = mkdtempSync(join(tmpdir(), "ccf-handover-env-"));
+      for (const d of ["bin", "proxy"]) cpSync(join(root, d), join(pkg, d), { recursive: true });
+      symlinkSync(createRequire(import.meta.url).resolve.paths("hpagent").find((d) => existsSync(join(d, "hpagent"))),
+                  join(pkg, "node_modules"));
+      const file = join(pkg, "handover.env");
+      // The holder ADOPTS a socket that already listens (a handover's fd 3), so the
+      // port is never free for a neighbouring file to take before the holder binds.
+      const sock = net.createServer();
+      await new Promise((r) => sock.listen(0, "127.0.0.1", r));
+      const port = sock.address().port;
+      const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port) };
+      for (const k of [...HOP_ENV, "LISTEN_PID", "CACHE_FIX_HOLD_PORT", "CACHE_FIX_SELF_HEAL"]) delete env[k];
+      Object.assign(env, { CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1",
+                           CACHE_FIX_WATCH_DEPLOY_MS: "200", CACHE_FIX_HANDOVER_ENV: file });
+      holder = spawn(process.execPath, [join(pkg, "bin", "claude-via-proxy.mjs"), "run-service"],
+                     { env, stdio: ["ignore", "ignore", "pipe", sock._handle.fd] });
+      sock.close();
+      holder.port = port;
+      holder.log = "";
+      holder.stderr.on("data", (d) => { holder.log += d; });
+      let body = await probe(port);
+      for (const by = Date.now() + 25_000; body !== "ok" && Date.now() < by; body = await probe(port)) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.equal(body, "ok", `the holder never came up, so nothing was measured: ${holder.log.slice(-300)}`);
+      const serving = (...not) => listeners(holder.port).find((q) => /server\.mjs/.test(cmdOf(q)) && !not.includes(q));
+      const has = (pid, kv) => readFileSync(`/proc/${pid}/environ`, "utf8").split("\0").includes(kv);
+      const first = serving();
+      assert.ok(first, "no proxy is serving, so there is nothing to swap");
+
+      // The file cannot move itself or arm the standby branch: a self-healed holder inherits this env.
+      writeFileSync(file, "CACHE_FIX_CAPTURE_MAX_MB=256\nCACHE_FIX_STANDBY=1\nCACHE_FIX_HANDOVER_ENV=/elsewhere.env\n");
+      assert.ok(!has(first, "CACHE_FIX_CAPTURE_MAX_MB=256"), "premise: the setting reached the proxy booted before it was written");
+      appendFileSync(join(pkg, "proxy", "helpers.mjs"), "\n// a deploy\n");
+      let second;
+      for (const by = Date.now() + 25_000; !(second = serving(first)) && Date.now() < by;) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      assert.ok(second, `the watcher never swapped the proxy: ${holder.log.slice(-300)}`);
+      assert.ok(has(second, "CACHE_FIX_CAPTURE_MAX_MB=256"),
+        "the proxy the watch swap spawned runs without the setting the handover file holds: it was started " +
+        "from the holder's boot environment, so a deploy that lost the race to the watcher never lands it");
+      assert.ok(has(second, `CACHE_FIX_HANDOVER_ENV=${file}`) && !has(second, "CACHE_FIX_STANDBY=1"),
+        "the file moved its own path or set CACHE_FIX_STANDBY for the proxy, and a self-healed holder inherits both");
+    } finally {
+      // The holder first, or it puts a proxy back. Then everything it leaves on
+      // the port, listening or not.
+      if (holder) {
+        holder.kill("SIGKILL");
+        for (let i = 0; i < 5; i++) {
+          const left = onPort(holder.port);
+          if (!left.length) break;
+          for (const q of left) { try { process.kill(Number(q), "SIGKILL"); } catch { } }
+          await new Promise((r) => setTimeout(r, 300));
+        }
+      }
+      if (pkg) rmSync(pkg, { recursive: true, force: true });
     }
   });
 });
