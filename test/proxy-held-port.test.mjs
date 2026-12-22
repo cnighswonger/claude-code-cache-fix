@@ -1319,10 +1319,13 @@ exec '${real(tool)}' "$@"
     // incumbent's command line to pick SIGUSR2 (the holder hands its socket on)
     // over SIGHUP (the port is unowned until the new child boots). The second
     // such `ps` the deploy asks about the holder is that question, and every
-    // second one after it when it asks again.
+    // second one after it when it asks again. The first is holderPidOn()'s,
+    // which decides whether the holder can be named at all.
     for (const [title, hangs, handsOn] of [
-      ["hands an older holder's port on although its `ps` of the holder hangs", "-eq 2", true],
-      ["signals nothing when its `ps` of the holder hangs on every ask", "-ge 2", false],
+      ["hands an older holder's port on although its `ps` of the holder hangs", '[ "$n" -eq 2 ]', true],
+      ["hands an older holder's port on although the look that names it hangs", '[ "$n" -eq 1 ]', true],
+      ["signals nothing when its `ps` of the holder hangs on every ask",
+       '[ "$n" -ge 2 ] && [ $((n % 2)) -eq 0 ]', false],
     ]) it(title, async () => {
       const port = await freePort();
       const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
@@ -1343,7 +1346,7 @@ if [ -e '${fault}/holder' ]; then
     "-p $H -o command="|"-o command= -p $H")
       echo . >> '${fault}/asked'
       n=$(wc -l < '${fault}/asked')
-      if [ "$n" ${hangs} ] && [ $((n % 2)) -eq 0 ]; then : > '${fault}/hung'; exec sleep 30; fi ;;
+      if ${hangs}; then : > '${fault}/hung'; exec sleep 30; fi ;;
   esac
 fi
 exec '${ps}' "$@"
@@ -2012,8 +2015,10 @@ exec '${ps}' "$@"
             if (cmd === "pgrep") return "4243\n";
             if (cmd === "ps") {
               const pid = args[args.indexOf("-p") + 1];
-              if (cmds[pid] instanceof Error) throw cmds[pid];
-              if (pid in cmds) return cmds[pid];
+              // `cmds.ppid` answers the `ppid=` look alone, not the `command=` one.
+              const key = args.at(-1) === "ppid=,command=" && "ppid" in cmds ? "ppid" : pid;
+              if (cmds[key] instanceof Error) throw cmds[key];
+              if (key in cmds) return cmds[key];
               if (pid === "4242") return "4241 node /any/proxy/server.mjs\n";
               if (pid === "4241") return "node /usr/local/bin/cache-fix-proxy run-service\n";
               return "node /any/proxy/server.mjs\n";
@@ -2133,6 +2138,12 @@ exec '${ps}' "$@"
         assert.equal(decide("4241\n4242\n"), null, "a `ps` that could not look still named a pid to signal");
         cmds = { 4241: Object.assign(new Error("no such pid"), { status: 1 }) };
         assert.equal(decide("4241\n4242\n"), 4242, "a pid that is gone is an answer, not a failed look");
+        // THE SAME FOR A HOLDER LSOF DID NOT LIST, reached through the parent.
+        assert.equal(decide("4242\n"), 4242, "a parent that is gone is an answer, not a failed look");
+        cmds = { 4241: Object.assign(new Error("ps hung"), { status: null }) };
+        assert.equal(decide("4242\n"), null, "a parent `ps` could not look at may be the holder");
+        cmds = { ppid: Object.assign(new Error("ps hung"), { status: null }) };
+        assert.equal(decide("4242\n"), null, "a listener whose parent went unasked was still named");
         cmds = {};
         // POLLED (100 ms for 10 s, 500 ms for 20 s), so silent; the launcher says it once.
         assert.deepEqual(said, [], "holderPidOn wrote to stderr; its pollers print it once per poll");

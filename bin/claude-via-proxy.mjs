@@ -656,7 +656,7 @@ function holderPidOn(port) {
   let cmd = "";
   try {
     cmd = probe("ps", ["-p", String(pid), "-o", "ppid=,command="]);
-  } catch { return pid; }
+  } catch (e) { return couldNotLook(e) ? null : pid; }
   // THE SAME SENTENCE AS ITS TWO SIBLINGS, and it was the one left ungated when
   // they were fixed: "names run-service" is not "is running our code", and the
   // difference is what makes a deploy a deploy instead of a no-op.
@@ -667,9 +667,10 @@ function holderPidOn(port) {
   if (/\brun-service\b/.test(cmd)) return holderVerdict(port, pid);
   const ppid = Number(cmd.trim().split(/\s+/)[0]);
   if (Number.isInteger(ppid) && ppid > 1) {
-    // Through the same cache: an empty answer is "parent gone", which falls
-    // through exactly as the old catch did.
+    // Through the same cache: an empty answer for a gone parent falls through.
+    // A parent `ps` could not look at may be the holder, so nobody is named.
     if (/\brun-service\b/.test(psOf(ppid))) return holderVerdict(port, ppid);
+    if (unread) return null;
   }
   return pid;
 }
@@ -1715,9 +1716,12 @@ function holdPort(rest) {
     // before signalling, so a second run-service against a healthy holder exits
     // 0 rather than churning it.
     const takeOver = (asks = 1) => {
+      // A look that could not tell, here or below, is asked again before it ends the run.
+      const askAgain = () => asks < 3 ? void setTimeout(takeOver, 500, asks + 1) : leaveAlone();
       const incumbent = holderPidOn(port);
       if (incumbent === "holder") return settle(0);   // ours already; nothing to do
-      if (incumbent === "stranger" || !incumbent) return leaveAlone(incumbent);
+      if (incumbent === "stranger") return leaveAlone(incumbent);
+      if (!incumbent) return askAgain();
       // ASK A HOLDER TO HAND THE PORT ON RATHER THAN DROP IT.
       //
       // A holder can spawn our replacement itself and pass it this very socket,
@@ -1732,9 +1736,7 @@ function holdPort(rest) {
       } catch (e) {
         // COULD NOT LOOK IS NOT "NOT A HOLDER": the release route below leaves
         // the port unowned. Ask again, then leave it alone.
-        if (couldNotLook(e)) {
-          return asks < 3 ? void setTimeout(takeOver, 500, asks + 1) : leaveAlone();
-        }
+        if (couldNotLook(e)) return askAgain();
       }
       if (argv.includes("run-service")) {
         try { process.kill(incumbent, "SIGUSR2"); } catch { return settle(0); }
@@ -1762,7 +1764,7 @@ function holdPort(rest) {
     const leaveAlone = (verdict) => {
       warn(verdict === "stranger"
         ? `[cache-fix] ${port} is held by a process that is not one of ours; leaving it alone\n`
-        : `[cache-fix] ${port}: could not read the command line of any process holding it; nothing was ` +
+        : `[cache-fix] ${port}: could not identify its holder; nothing was ` +
           `signalled or started. If this was a deploy, it has NOT taken effect.\n`);
       return settle(verdict === "stranger" ? 1 : 0);
     };

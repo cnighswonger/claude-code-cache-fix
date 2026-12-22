@@ -110,7 +110,7 @@ describe("probe bounding", () => {
     // exit 0 reads as "already running your code", so it has to SAY it was not.
     if (hang === "ps") {
       assert.equal(settled.code, 0, `an unreadable holder must leave the run at exit 0. stderr: ${err.slice(-400)}`);
-      assert.match(err, new RegExp(`${port}: could not read the command line of any process holding it.*NOT taken effect`),
+      assert.match(err, new RegExp(`${port}: could not identify its holder.*NOT taken effect`),
         "the run exited 0 in silence, so a deploy that did not take reads as one that did");
     }
   });
