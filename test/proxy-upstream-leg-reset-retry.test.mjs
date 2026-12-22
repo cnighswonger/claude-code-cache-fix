@@ -10,11 +10,11 @@
 //      (nothing written to the wire yet) -- covers both a hop that resets the
 //      CONNECT before replying and a reused socket the peer already reset
 //      (req.reusedSocket + ECONNRESET, Node's own documented idiom).
-//  (2) an Agent idle timeout well under privoxy's 300s, so a keep-alive socket
+//  (2) an Agent idle timeout well under the hop's idle 300s, so a keep-alive socket
 //      idle that long is destroyed and never handed back out for reuse.
 //
 // Case 1 goes through test/fixtures/resetting-hop.mjs, a CONNECT-relay stub
-// standing in for the privoxy hop; cases 2/3 dial a raw backend directly --
+// standing in for that hop; cases 2/3 dial a raw backend directly --
 // forwardRequest's retry logic reads the SAME socket/request events whether
 // the reset came from the immediate peer or was relayed through a hop several
 // legs down, so a direct reset is an equally faithful reproduction of "the hop
@@ -248,7 +248,7 @@ describe("upstream leg resets (PR fix/upstream-leg-resets)", () => {
     }
   });
 
-  it("destroys an idle keep-alive socket well under privoxy's 300s timeout, so two requests apart use two connections and two close together share one", async () => {
+  it("destroys an idle keep-alive socket well under the hop's 300s idle timeout, so two requests apart use two connections and two close together share one", async () => {
     const srv = net.createServer((sock) => {
       sock.on("data", (c) => {
         if (!c.toString().includes("\r\n\r\n")) return;
