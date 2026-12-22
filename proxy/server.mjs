@@ -1523,7 +1523,7 @@ function exitWithParent() {
     // The respawn is the part `off` turns off. We still exit below.
     if (advertised && process.env.CACHE_FIX_SELF_HEAL !== "off") {
       try {
-        spawn(process.execPath, [join(__dirname, "..", "bin", "claude-via-proxy.mjs"), "run-service"], {
+        const next = spawn(process.execPath, [join(__dirname, "..", "bin", "claude-via-proxy.mjs"), "run-service"], {
           // fd2 INHERITED, NOT DISCARDED. `stdio: "ignore"` sent all three to
           // /dev/null, which silences the holder this becomes, every proxy it
           // supervises, and every handover successor below it — those inherit,
@@ -1555,7 +1555,13 @@ function exitWithParent() {
           // it. Clear it where it stops being true.
           env: { ...process.env, CACHE_FIX_PROXY_PORT: advertised,
                  CACHE_FIX_HELD_PORT: undefined, CACHE_FIX_HELD_BY: undefined },
-        }).unref();
+        });
+        // EACCES, EAGAIN, EMFILE, ENFILE and ENOENT do not throw: they leave a
+        // child with no pid and arrive as 'error'. Nothing started, so the tick
+        // stays armed and tries again.
+        next.on("error", (e) => process.stderr.write(`[cache-fix] holder died and the respawn failed: ${e.message}\n`));
+        next.unref();
+        if (!next.pid) return;
         // ONE SUCCESSOR AT A TIME. Cleared here, not after the wait below: the
         // wait can run past the next 1s tick, and a tick that fires while we
         // are already waiting for THIS successor would spawn a second one
