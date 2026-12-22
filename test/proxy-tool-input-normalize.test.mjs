@@ -129,3 +129,32 @@ test("onRequest: no-op when no tools or messages", async () => {
   await ext.onRequest(ctx);
   assert.equal(ctx.meta.toolInputNormalizeCount, undefined);
 });
+
+test("onRequest: leaves inputs alone for a message-threads client, and only for it", async () => {
+  const history = () =>
+    makeBody(TOOLS, [
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", name: "Read", input: { limit: 5, offset: 0, file_path: "/x" } },
+          { type: "tool_use", name: "Write", input: { file_path: "/x", content: "hi", _extra: true } },
+        ],
+      },
+    ]);
+  const run = async (beta) => {
+    const ctx = {
+      body: { ...history(), thread: { type: "create" } },
+      headers: { "anthropic-beta": beta },
+      meta: {},
+    };
+    await ext.onRequest(ctx);
+    return ctx;
+  };
+
+  const threaded = await run("context-1m-2025-08-07,message-threads-2026-08-12,effort-2025-11-24");
+  assert.equal(JSON.stringify(threaded.body.messages), JSON.stringify(history().messages));
+  assert.equal(threaded.meta.toolInputNormalizeCount, undefined);
+
+  const plain = await run("context-1m-2025-08-07,effort-2025-11-24");
+  assert.equal(plain.meta.toolInputNormalizeCount, 2);
+});
