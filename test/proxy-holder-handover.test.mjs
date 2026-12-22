@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
+import { DEAD_HOP, OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
@@ -553,6 +553,7 @@ describe("holder handover (SIGUSR2)", () => {
         // sibling case below (run 31146142838).
         const origin = net.createServer((s) => {
           let answered = false;
+          s.on("error", () => {});
           s.on("data", () => { if (!answered) { answered = true; s.end("pong"); } });
         });
     await new Promise((r) => origin.listen(0, "127.0.0.1", r));
@@ -565,7 +566,7 @@ describe("holder handover (SIGUSR2)", () => {
                      "CACHE_FIX_HOLD_PORT", "CACHE_FIX_WATCH_DEPLOY_MS",
                      "CACHE_FIX_FALLBACK_PROXIES"]) delete env[k];
     // A port nobody listens on, which is what a stopped privoxy leaves behind.
-    if (deadHop) env.CACHE_FIX_FALLBACK_PROXIES = `http://127.0.0.1:${await freePort()}`;
+    if (deadHop) env.CACHE_FIX_FALLBACK_PROXIES = DEAD_HOP;
     // STDERR KEPT. The launcher writes "standby relay gone (…)" precisely for
     // this case, and discarding it made "the standby never spawned" and "the
     // standby never armed" produce the same message — one flake here was
@@ -654,8 +655,12 @@ describe("holder handover (SIGUSR2)", () => {
       // follows is pure timing — this box coalesces the writes and never split
       // it in any local run, while CI node 22 did: "write after end",
       // ERR_STREAM_WRITE_AFTER_END, thrown from this handler (run 31146142838).
-      let answered = false;
+      let answered = false, ours;
+      s.on("error", () => {});
       s.on("data", (d) => {
+        // A first read of `GET ` is a neighbouring file polling this port, not the relay.
+        ours ??= !String(d).startsWith("GET ");
+        if (!ours) return s.destroy();
         if (head.length < 200) head += d.subarray(0, 200);
         bytes += d.length;
         if (!answered && bytes >= BODY) {
