@@ -838,7 +838,7 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       // OLDER THAN THE WINDOW before we signal: 6.3s against 4000ms, then as
       // long as the second chunk takes, up to 30s: the writer's 3s ticks start
       // when the request REACHES the upstream, which a busy host delays. That
-      // is the whole premise — a young request is immune and proves nothing.
+      // is the whole premise: a young request is immune and proves nothing.
       // WAIT ON THE CLOCK, not on a chunk count: the count is satisfied within
       // the first seconds and would signal while the request is still younger
       // than the window, where every implementation keeps it and the case

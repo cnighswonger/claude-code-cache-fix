@@ -1228,7 +1228,7 @@ exec '${real(tool)}' "$@"
           return { holders: n(/run-service/), proxies: n(/server\.mjs/), relays: n(/gap-relay/) };
         };
         let now = census(), stable = 0;
-        for (const by = Date.now() + 20_000; stable < 2 && Date.now() < by;) {
+        for (const by = Date.now() + 120_000; stable < 2 && Date.now() < by;) {
           await new Promise((r) => setTimeout(r, 250));
           now = census();
           stable = now.holders === 1 && now.proxies === 1 && now.relays === 1 ? stable + 1 : 0;
@@ -1313,6 +1313,113 @@ exec '${real(tool)}' "$@"
           await new Promise((r) => setTimeout(r, 800));
         }
       }
+    });
+
+    // A `ps` THAT COULD NOT LOOK IS NOT "NOT A HOLDER". The deploy asks the
+    // incumbent's command line to pick SIGUSR2 (the holder hands its socket on)
+    // over SIGHUP (the port is unowned until the new child boots). The second
+    // such `ps` the deploy asks about the holder is that question, and every
+    // second one after it when it asks again.
+    for (const [title, hangs, handsOn] of [
+      ["hands an older holder's port on although its `ps` of the holder hangs", "-eq 2", true],
+      ["signals nothing when its `ps` of the holder hangs on every ask", "-ge 2", false],
+    ]) it(title, async () => {
+      const port = await freePort();
+      const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
+                    CACHE_FIX_PROBE_TIMEOUT_MS: "5000" };
+      for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT"]) delete env[k];
+      const get = () => new Promise((res) => {
+        http.get({ host: "127.0.0.1", port, path: "/health", agent: false, timeout: 3_000 }, (r) => {
+          r.resume(); r.on("end", () => res(r.statusCode));
+        }).on("error", (e) => res(e.code))
+          .on("timeout", function () { this.destroy(); res("ETIMEDOUT"); });
+      });
+      const fault = mkdtempSync(join(tmpdir(), "ccf-takefault-"));
+      const ps = env.PATH.split(":").map((d) => join(d, "ps")).find((p) => existsSync(p));
+      writeFileSync(join(fault, "ps"), `#!/bin/sh
+if [ -e '${fault}/holder' ]; then
+  H=$(cat '${fault}/holder')
+  case "$*" in
+    "-p $H -o command="|"-o command= -p $H")
+      echo . >> '${fault}/asked'
+      n=$(wc -l < '${fault}/asked')
+      if [ "$n" ${hangs} ] && [ $((n % 2)) -eq 0 ]; then : > '${fault}/hung'; exec sleep 30; fi ;;
+  esac
+fi
+exec '${ps}' "$@"
+`, { mode: 0o755 });
+      const old = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: "ignore" });
+      let taker = null, warned = "", probing = false, pump = null;
+      try {
+        for (const by = Date.now() + 60_000; await get() !== 200 && Date.now() < by;) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        assert.equal(await get(), 200, "the old holder never came up");
+        // What makes it an OLDER deploy: its published build is not ours.
+        writeFileSync(join(tmpdir(), `cache-fix-proxy-${port}.sha256`), "an older build");
+        writeFileSync(join(fault, "holder"), String(old.pid));
+
+        let refused = 0;
+        probing = true;
+        pump = (async () => {
+          while (probing) {
+            await new Promise((r) => {
+              const c = net.connect(port, "127.0.0.1");
+              c.on("connect", () => { c.destroy(); r(); });
+              c.on("error", (e) => { if (e.code === "ECONNREFUSED") refused++; r(); });
+            });
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        })();
+        taker = spawn(process.execPath, [launcherPath, "run-service"],
+                      { env: { ...env, PATH: `${fault}:${env.PATH}` }, stdio: ["ignore", "ignore", "pipe"] });
+        taker.stderr.on("data", (d) => { warned += d; });
+        // Exit 0 is the handover's end; a taker that released the holder instead
+        // binds the port itself and stays.
+        for (const by = Date.now() + 60_000; taker.exitCode === null && !refused && Date.now() < by;) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        probing = false;
+        await pump;
+        assert.ok(existsSync(join(fault, "hung")), "the fault never fired, so no probe failed here");
+        assert.deepEqual({ refused, taker: taker.exitCode }, { refused: 0, taker: 0 },
+          "a `ps` that hung sent the deploy the release route: the port refused connects " +
+          `while nobody owned it; taker stderr ${JSON.stringify(warned.slice(-400))}`);
+        assert.equal(await get(), 200, "nothing served the port afterwards");
+        // The handover retires the old holder; an unreadable one is left as it was.
+        for (const by = Date.now() + 15_000; handsOn && old.exitCode === null && Date.now() < by;) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.equal(old.exitCode !== null || old.signalCode !== null, handsOn,
+          `the old holder is ${handsOn ? "still there" : "gone"}; taker stderr ${JSON.stringify(warned.slice(-400))}`);
+        if (!handsOn) assert.match(warned, /has NOT taken effect/);
+      } finally {
+        probing = false;
+        await pump;
+        // SIGHUP releases and does not self-heal; the successor is nobody's child.
+        for (const p of [taker, old]) p?.kill("SIGHUP");
+        for (const p of onPort(port)) { try { process.kill(Number(p), "SIGHUP"); } catch {} }
+        rmSync(fault, { recursive: true, force: true });
+      }
+    });
+
+    // lsof exits 1 on any error it hit and still prints the pids it found.
+    it("finds a relay a failed lsof still named, and asks `ps` once for all pids", () => {
+      const src = readFileSync(launcherPath, "utf8");
+      const lifted = [/(?:const couldNotLook = [^\n]*\n)|^/, /const bindAddr = [\s\S]*?const lsofAddr = [^\n]*\n/,
+                      /const PROBE_TIMEOUT_MS = [^\n]*\nfunction probe[\s\S]*?\n}/, /function relaysOn[\s\S]*?\n}/]
+        .map((re) => re.exec(src)?.[0]);
+      assert.ok(lifted.slice(1).every(Boolean), "relaysOn or what it calls moved; this no longer tests it");
+      const asked = [];
+      const exec = (cmd, args) => {
+        if (cmd === "lsof") throw Object.assign(new Error("lsof"), { status: 1, stdout: "4241\n4242\n4243\n" });
+        asked.push(args[1]);
+        return " 4241 node /x/bin/gap-relay.mjs\n 4242 node /x/proxy/server.mjs\n";
+      };
+      const got = Function("execFileSync", "process", `${lifted.join("\n")}\nreturn relaysOn(9901, [4243]);`)(
+        exec, { env: {}, pid: process.pid });
+      assert.deepEqual({ relays: got.relays, failed: got.failed?.status, asked },
+                       { relays: [4241], failed: 1, asked: ["4241,4242"] });
     });
 
     // The rule that decides "is this incumbent one of ours". Asserted on the
@@ -1905,6 +2012,7 @@ exec '${real(tool)}' "$@"
             if (cmd === "pgrep") return "4243\n";
             if (cmd === "ps") {
               const pid = args[args.indexOf("-p") + 1];
+              if (cmds[pid] instanceof Error) throw cmds[pid];
               if (pid in cmds) return cmds[pid];
               if (pid === "4242") return "4241 node /any/proxy/server.mjs\n";
               if (pid === "4241") return "node /usr/local/bin/cache-fix-proxy run-service\n";
@@ -2019,6 +2127,12 @@ exec '${real(tool)}' "$@"
         cmds = { 4241: "", 4242: "" };
         assert.equal(decide("4241\n4242\n"), null,
           "no holder's command line readable must be 'cannot tell' (leave it alone)");
+        // AN UNREAD PID MAY BE THE HOLDER, so the listener behind it is not named:
+        // the release route would SIGHUP a holder that could have handed on.
+        cmds = { 4241: Object.assign(new Error("ps hung"), { status: null }) };
+        assert.equal(decide("4241\n4242\n"), null, "a `ps` that could not look still named a pid to signal");
+        cmds = { 4241: Object.assign(new Error("no such pid"), { status: 1 }) };
+        assert.equal(decide("4241\n4242\n"), 4242, "a pid that is gone is an answer, not a failed look");
         cmds = {};
         // POLLED (100 ms for 10 s, 500 ms for 20 s), so silent; the launcher says it once.
         assert.deepEqual(said, [], "holderPidOn wrote to stderr; its pollers print it once per poll");

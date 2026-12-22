@@ -557,6 +557,8 @@ function holderVerdict(port, pid) {
 // shim; not any .mjs under a bin/ or proxy/, which signals another package's script.
 // test/proc-helpers.mjs OURS is a different rule for a different job (a test's sweep).
 const OUR_CMD = /(?:^|[\s/])(?:proxy\/server\.mjs|bin\/(?:claude-via-proxy|gap-relay)\.mjs|cache-fix-proxy)(?:\s|$)/;
+// `ps` exiting 1 is its answer (no such pid); any other failure is a look that never happened.
+const couldNotLook = (e) => e.status !== 1;
 
 // Returns "holder" when the owner is a holder of ours (nothing to do), a pid
 // when it is something of ours we may ask to stop, "stranger" when listeners
@@ -592,14 +594,16 @@ function holderPidOn(port) {
   // watcher does NOT reach here — it calls codeFingerprint() only; an earlier
   // version of this sentence said it did.)
   //
-  // A miss stays a miss: `ps` failing for a pid means it went away between lsof
-  // and now, and the cache records that as "" so the second reader draws the
-  // same conclusion instead of re-asking a question already answered.
+  // A miss stays a miss: the cache records it as "" so the second reader draws
+  // the same conclusion instead of re-asking a question already answered.
+  // `unread` marks a miss that is not "the pid went away".
   const cmdOf = new Map();
+  let unread = false;
   const psOf = (pid) => {
     if (!cmdOf.has(pid)) {
       let c = "";
-      try { c = probe("ps", ["-p", String(pid), "-o", "command="]); } catch { c = ""; }
+      try { c = probe("ps", ["-p", String(pid), "-o", "command="]); }
+      catch (e) { unread ||= couldNotLook(e); }
       cmdOf.set(pid, c);
     }
     return cmdOf.get(pid);
@@ -607,10 +611,13 @@ function holderPidOn(port) {
   // OURS BY COMMAND LINE, before anything below can name a pid to signal. An
   // unreadable one (`ps` timed out, the pid went away) is "cannot tell".
   const mine = pids.filter((p) => OUR_CMD.test(psOf(p)));
-  if (!mine.length) return pids.some((p) => psOf(p) !== "") ? "stranger" : null;
   for (const p of mine) {
     if (/\brun-service\b/.test(psOf(p))) return holderVerdict(port, p);
   }
+  // The unread pid may be the holder: naming the listener behind it would send
+  // the deploy to SIGHUP a holder that could have handed the port on.
+  if (unread) return null;
+  if (!mine.length) return pids.some((p) => psOf(p) !== "") ? "stranger" : null;
   // NOT THE STANDBY, unless it is all there is. lsof returns ascending pid order
   // and the standby is spawned at bind — before the first proxy child — so it is
   // always pids[0]. Measured consequence: a holder SIGKILLed while its child
@@ -654,12 +661,9 @@ function holderPidOn(port) {
   // they were fixed: "names run-service" is not "is running our code", and the
   // difference is what makes a deploy a deploy instead of a no-op.
   //
-  // NEARLY UNREACHABLE, and the one path is nameable: the loop above tests every
-  // pid and `pid` comes from that same array, so this is only reached when `ps`
-  // throws for it there (fork pressure) and succeeds here. No test drives it;
-  // gating it costs one comparison. An earlier comment called the reachability
-  // unestablished on the strength of a write-probe whose CONTROL also recorded
-  // nothing — void, not negative. Reading settled it.
+  // NEARLY UNREACHABLE: the loop above tests every pid and `pid` comes from that
+  // same array, so this needs `ps` to answer differently here. No test drives
+  // it; gating it costs one comparison.
   if (/\brun-service\b/.test(cmd)) return holderVerdict(port, pid);
   const ppid = Number(cmd.trim().split(/\s+/)[0]);
   if (Number.isInteger(ppid) && ppid > 1) {
@@ -675,19 +679,21 @@ function holderPidOn(port) {
 // matched as its SCRIPT path, not the word: "gap-relay" anywhere in a command
 // line is also an install path that merely contains it.
 //
-// `failed` is set when the scan could not look. This process is itself in a
-// completed lsof, so any lsof throw is that; `ps` exiting 1 is a pid gone.
+// `failed` is set when the scan could not look. lsof exits 1 on any error it hit
+// and still prints the pids it found, and this process is itself in a completed
+// one, so any lsof throw is that. One `ps` for all, so a scan blocks for at most
+// two probe timeouts.
 function relaysOn(port, except) {
-  let out = "";
+  let out = "", failed;
   try {
     out = probe("lsof", ["-nP", "-t", `-iTCP@${lsofAddr()}:${port}`, "-sTCP:LISTEN"]);
-  } catch (e) { return { relays: [], failed: e }; }
-  let failed;
-  const relays = out.trim().split("\n").map(Number).filter((p) => {
-    if (!Number.isInteger(p) || p <= 1 || except.includes(p) || p === process.pid) return false;
-    try { return /\/bin\/gap-relay\.mjs(?:\s|$)/.test(probe("ps", ["-p", String(p), "-o", "command="])); }
-    catch (e) { if (e.status !== 1) failed = e; return false; }
-  });
+  } catch (e) { failed = e; out = String(e.stdout || ""); }
+  const pids = out.trim().split("\n").map(Number)
+    .filter((p) => Number.isInteger(p) && p > 1 && !except.includes(p) && p !== process.pid);
+  let rows = "";
+  try { if (pids.length) rows = probe("ps", ["-p", pids.join(","), "-o", "pid=,command="]); }
+  catch (e) { if (couldNotLook(e)) failed = e; }
+  const relays = [...rows.matchAll(/^ *(\d+) .*\/bin\/gap-relay\.mjs(?:\s|$)/gm)].map((m) => Number(m[1]));
   return { relays, failed };
 }
 
@@ -1708,7 +1714,7 @@ function holdPort(rest) {
     // reach this path when our own bind lost — and we identify the incumbent
     // before signalling, so a second run-service against a healthy holder exits
     // 0 rather than churning it.
-    const takeOver = () => {
+    const takeOver = (asks = 1) => {
       const incumbent = holderPidOn(port);
       if (incumbent === "holder") return settle(0);   // ours already; nothing to do
       if (incumbent === "stranger" || !incumbent) return leaveAlone(incumbent);
@@ -1723,7 +1729,13 @@ function holdPort(rest) {
       let argv = "";
       try {
         argv = probe("ps", ["-o", "command=", "-p", String(incumbent)]);
-      } catch { }
+      } catch (e) {
+        // COULD NOT LOOK IS NOT "NOT A HOLDER": the release route below leaves
+        // the port unowned. Ask again, then leave it alone.
+        if (couldNotLook(e)) {
+          return asks < 3 ? void setTimeout(takeOver, 500, asks + 1) : leaveAlone();
+        }
+      }
       if (argv.includes("run-service")) {
         try { process.kill(incumbent, "SIGUSR2"); } catch { return settle(0); }
         // Confirm it actually happened. An incumbent too old to know SIGUSR2
