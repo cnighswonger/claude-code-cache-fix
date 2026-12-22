@@ -327,8 +327,14 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {}, port: ta
       const r = await Promise.race([get(), exited.then(() => null)]);
       if (r === null) {
         await Promise.race([closed, new Promise((q) => setTimeout(q, 5_000))]);   // 'exit' can beat the last stderr chunk
-        // A neighbour took the number freePort() let go: take another.
-        busy = tries > 1 && /EADDRINUSE/.test(warned);
+        // A neighbour took the number freePort() let go: it is no longer ours to
+        // sweep (the after() sweep SIGHUPs every launcher or proxy on a registered
+        // port, a neighbour's included), retried or not, so it leaves the list
+        // before anything throws.
+        const inUse = /EADDRINUSE/.test(warned);
+        const i = usedPorts.indexOf(port);
+        if (inUse && i >= 0) usedPorts.splice(i, 1);
+        busy = tries > 1 && inUse;
         assert.ok(busy, `the launcher exited before the held port came up. stdout: ${said} stderr: ${warned}`);
         break;
       }
@@ -439,6 +445,53 @@ setInterval(() => {}, 1e9);
     try { victim.kill("SIGKILL"); } catch { }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// A PORT WITHHELDPORT GAVE UP ON IS NOT THE FILE'S TO SWEEP: after() sweeps every
+// usedPorts number, so a number a neighbour took (EADDRINUSE, retry on a fresh
+// one) must leave the list or the sweep signals what the neighbour runs there.
+// Staged with a listener of our own on a registered number (`port` is that seam):
+// nothing is signalled, the list is what is read.
+async function withNeighbour(fn) {
+  const squatter = net.createServer();
+  await new Promise((r) => squatter.listen(0, "127.0.0.1", r));
+  try { await fn(squatter.address().port); } finally { squatter.close(); }
+}
+
+it("drops a port a neighbour took from the sweep list when it retries on another", async () => {
+  await withNeighbour(async (taken) => {
+    usedPorts.push(taken);
+    let got;
+    await withHeldPort(async ({ port }) => { got = port; }, { port: taken });
+    assert.ok(got && got !== taken, "control: the launcher came up on the number the neighbour held, so nothing was retried");
+    assert.ok(!usedPorts.includes(taken), `${taken} was given up on but is still in the list the after() sweep SIGHUPs`);
+  });
+});
+
+// On the LAST try the same EADDRINUSE is not retried but thrown, and the number
+// is the neighbour's all the same.
+it("drops a port a neighbour took from the sweep list on the last try too", async () => {
+  await withNeighbour(async (taken) => {
+    usedPorts.push(taken);
+    await assert.rejects(withHeldPort(async () => {}, { port: taken }, 1), /exited before the held port came up/);
+    assert.ok(!usedPorts.includes(taken), `${taken} was given up on but is still in the list the after() sweep SIGHUPs`);
+  });
+});
+
+// splice(indexOf(x), 1) with x absent is splice(-1, 1): the LAST registered port,
+// some other case's, silently leaves the list. Read as the start index of every
+// splice, because the list itself is being pushed to by cases running beside this.
+it("drops only the port it gave up on, never the last one registered", async () => {
+  await withNeighbour(async (taken) => {
+    const splice = usedPorts.splice;
+    const starts = [];
+    usedPorts.splice = (start, ...rest) => { starts.push(start); return splice.call(usedPorts, start, ...rest); };
+    let got;
+    try { await withHeldPort(async ({ port }) => { got = port; }, { port: taken }); }
+    finally { delete usedPorts.splice; }
+    assert.ok(got && got !== taken, "control: nothing was retried, so the give-up path never ran");
+    assert.deepEqual(starts.filter((s) => s < 0), [], "a splice started at -1: it dropped the last registered port");
+  });
 });
 
 // The forced-kill case's probe. classify() reads strings only: this answers "ok"
