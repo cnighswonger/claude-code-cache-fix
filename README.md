@@ -137,9 +137,9 @@ Or let the launcher do both steps for you with `--remote-control`:
 cache-fix-proxy --remote-control
 ```
 
-The `--remote-control` flag is the one-command equivalent of the manual wiring above: it starts the proxy in forward-proxy mode, waits for the CA, and launches `claude` pointed at `HTTPS_PROXY` with `NODE_EXTRA_CA_CERTS` set (and adds `127.0.0.1,localhost,::1` to `NO_PROXY` so local services — e.g. HTTP/SSE-transport MCP servers on localhost — bypass the proxy rather than being routed at it; any existing `NO_PROXY` is preserved). Without the flag the launcher stays in reverse-proxy mode (sets `ANTHROPIC_BASE_URL`), unchanged. Two things worth knowing: Remote Control does a trusted-device enrollment on first connect that can need a few `/remote-control` retries (a Claude Code step that runs upstream, not a proxy failure); and enabling RC on an already-warm session costs a **single** prompt-cache rebuild (RC adds an `anthropic-beta` the cache keys on), so if you want RC, launching with `--remote-control` from the start avoids that one-time flip. `cache-fix-proxy --help` documents both.
+The `--remote-control` flag is the one-command equivalent of the manual wiring above: it starts the proxy in forward-proxy mode, waits for the CA, and launches `claude` pointed at `HTTPS_PROXY` with `NODE_EXTRA_CA_CERTS` set (and, from 4.4.0-beta.0 ([#257](https://github.com/cnighswonger/claude-code-cache-fix/pull/257)), adds `127.0.0.1,localhost,::1` to `NO_PROXY` so local services — e.g. HTTP/SSE-transport MCP servers on localhost — bypass the proxy rather than being routed at it; any existing `NO_PROXY` is preserved; 4.3.0 does not). Without the flag the launcher stays in reverse-proxy mode (sets `ANTHROPIC_BASE_URL`), unchanged. Two things worth knowing: Remote Control does a trusted-device enrollment on first connect that can need a few `/remote-control` retries (a Claude Code step that runs upstream, not a proxy failure); and enabling RC on an already-warm session costs a **single** prompt-cache rebuild (RC adds an `anthropic-beta` the cache keys on), so if you want RC, launching with `--remote-control` from the start avoids that one-time flip. `cache-fix-proxy --help` documents both.
 
-> If you wire forward-proxy mode manually (setting `HTTPS_PROXY` yourself instead of using `--remote-control`), set `NO_PROXY=127.0.0.1,localhost,::1` as well, or local HTTP-transport MCP servers and other localhost services will be routed at the cache-fix proxy and fail. stdio-transport MCP servers are unaffected (they use pipes, not the network).
+> If you wire forward-proxy mode manually (setting `HTTPS_PROXY` yourself instead of using `--remote-control`, or using it on 4.3.0), set `NO_PROXY=127.0.0.1,localhost,::1` as well, or local HTTP-transport MCP servers and other localhost services will be routed at the cache-fix proxy and fail. stdio-transport MCP servers are unaffected (they use pipes, not the network).
 
 How it works: the proxy also handles HTTP `CONNECT`. It MITMs **only** the upstream host (`api.anthropic.com`), terminating TLS with a locally-generated CA so it can run the same extension pipeline, and **blind-tunnels every other CONNECT** (mcp-proxy, telemetry, npm, ...) untouched. On first start it generates a CA under `$CLAUDE_CONFIG_DIR/cache-fix-ca/` (default `~/.claude/cache-fix-ca/`; override with `CACHE_FIX_CA_DIR`); the client must trust it via `NODE_EXTRA_CA_CERTS`. A WebSocket/Upgrade to the upstream host (e.g. `/voice`) is relayed to upstream as-is. Because base URL stays `api.anthropic.com`, all of `/api/oauth/*`, `/v1/agents`, Remote Control credential fetches, etc. pass through untouched and RC stays enabled.
 
@@ -164,32 +164,66 @@ Three ways to wire it, depending on how broadly you want the vars to apply.
 
 > **If anything else on this host also MITMs `api.anthropic.com`** — a corporate
 > TLS-inspecting agent, an account-switching pin proxy — do not use these
-> recipes. `NODE_EXTRA_CA_CERTS` takes one file, so pinning it to our CA alone
-> silently untrusts every other component. Use `--remote-control`, which
-> publishes into `ca-trust.d/` and consumes the merged bundle instead. See
+> recipes with our CA alone. `NODE_EXTRA_CA_CERTS` takes one file, so pinning it
+> to our CA alone silently untrusts every other component. Put both CAs in one
+> file ([how](#client-trust-behind-a-tls-inspecting-corporate-proxy)), or use
+> `--remote-control` with a merged bundle (needs 4.4.0-beta.0 or newer). See
 > [Coexisting with another MITM](#coexisting-with-another-mitm-on-the-same-machine-ca-trustd).
 
 ```bash
 # a) per-invocation — scoped to just this claude run
-HTTPS_PROXY=http://127.0.0.1:9801 \
+np=${NO_PROXY:-$no_proxy}; np="127.0.0.1,localhost,::1${np:+,$np}"
+HTTPS_PROXY=http://127.0.0.1:9801 NO_PROXY=$np no_proxy=$np \
 NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-ca/ca.pem \
   claude
 
-# b) whole shell — add to ~/.zshrc / ~/.bashrc (every HTTPS in that shell goes
-#    through the proxy; harmless since non-anthropic hosts are blind-tunneled,
-#    but that shell's HTTPS breaks if the proxy is ever down)
+# b) whole shell — add to ~/.zshrc / ~/.bashrc (every HTTPS in that shell, and
+#    every program Claude Code starts from it, goes through the proxy; that
+#    shell's HTTPS breaks if the proxy is ever down)
 export HTTPS_PROXY=http://127.0.0.1:9801
+: "${NO_PROXY:=$no_proxy}"   # adopt a lowercase-only no_proxy
+export NO_PROXY="127.0.0.1,localhost,::1${NO_PROXY:+,$NO_PROXY}"
+export no_proxy=$NO_PROXY
 export NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-ca/ca.pem
 
 # c) scoped to claude only — a shell function (recommended; avoids b's blast radius)
 claude() {
-  HTTPS_PROXY=http://127.0.0.1:9801 \
+  local np=${NO_PROXY:-$no_proxy}; np="127.0.0.1,localhost,::1${np:+,$np}"
+  HTTPS_PROXY=http://127.0.0.1:9801 NO_PROXY=$np no_proxy=$np \
   NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-ca/ca.pem \
     command claude "$@"
 }
 ```
 
+#### Client trust behind a TLS-inspecting corporate proxy
+
+If a corporate proxy inspects TLS, the hosts we blind-tunnel (everything except
+`api.anthropic.com`) come back re-signed by its root. Claude Code adds
+`NODE_EXTRA_CA_CERTS` to its built-in and system roots, so a corporate root that
+is in neither must go in the same file as our CA. Build one file holding both
+(temp file + `mv`, so nothing reads it half-written) and use it in place of
+`ca.pem` in a), b) or c):
+
+```bash
+# awk 1, not cat: it ends every input with a newline, so no certificate is torn
+awk 1 ~/.claude/cache-fix-ca/ca.pem /path/to/corporate-root.pem > ~/.claude/cache-fix-client-ca.pem.tmp &&
+  mv ~/.claude/cache-fix-client-ca.pem.tmp ~/.claude/cache-fix-client-ca.pem
+export NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-client-ca.pem   # or set it in the recipe you chose
+```
+
+A mistyped input path makes `awk` exit non-zero, so the `&&` stops before the
+`mv` and a bundle already there is left as it was.
+
+Rebuild this file whenever cache-fix regenerates its CA (the proxy does so when
+its CA directory is wiped): a copy holding the old CA makes the client distrust
+the proxy.
+
 #### Coexisting with another MITM on the same machine (`ca-trust.d`)
+
+*Needs 4.4.0-beta.0 or newer (`npm install -g claude-code-cache-fix@next`).
+`npm install -g claude-code-cache-fix` installs the `latest` tag, 4.3.0 at the
+time of writing, which has no `ca-trust.d` handling: its `--remote-control`
+hands Claude `ca.pem` alone.*
 
 `NODE_EXTRA_CA_CERTS` takes exactly **one** file. If anything else on the host
 also MITMs `api.anthropic.com` and also sets that variable — a corporate agent,
@@ -213,6 +247,19 @@ bundle**: merging requires finding the ambient corporate roots, which is
 environment-specific (a Linux host may keep them outside the bundle a shell
 points at; a Mac keeps them in the keychain), and two components both rebuilding
 it would race one output.
+
+Nothing in cache-fix builds `ca-trust.pem`, so if you or another tool have not
+built it, `--remote-control` finds no bundle and hands Claude our CA alone, with
+no corporate root. To build it yourself, after one `--remote-control` launch has
+published `ca-trust.d/ccf.pem`:
+
+```bash
+cd "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+awk 1 ca-trust.d/*.pem /path/to/corporate-root.pem > ca-trust.pem.tmp &&
+  mv ca-trust.pem.tmp ca-trust.pem
+```
+
+Re-run it when a publisher's CA changes.
 
 The bundle is used only if node, handed that file, will actually verify our
 proxy's leaf. The launcher does not predict that — it asks: a child process with
@@ -244,9 +291,9 @@ not ask drops every corporate root on a machine whose bundle was fine.
 **A damaged merge does not cost the other publishers their CAs.** The damage
 lives in the merge, not in the files that fed it, so the launcher rebuilds from
 the `ca-trust.d/` publishers that still work rather than falling back to its own
-CA alone. The saving is one certificate per surviving publisher: measured on
-this box (ours plus one peer), one certificate under the old fallback against
-two under the rebuild; on a three-publisher host, one against three.
+CA alone. The saving is one certificate per surviving publisher: measured with
+ours plus one peer, one certificate under the old fallback against two under the
+rebuild; with three publishers, one against three.
 
 Both paths are fixed names under `<config>`, deliberately with no env override
 of their own. They are two halves of one rendezvous: a knob on either half alone
@@ -289,7 +336,7 @@ Failed to fetch version from .../claude-code-releases/latest after 3 attempt(s):
   unable to verify the first certificate
 ```
 
-Measured with `openssl s_client -proxy 127.0.0.1:9901 -connect downloads.claude.ai:443
+Measured with `openssl s_client -proxy 127.0.0.1:9801 -connect downloads.claude.ai:443
 -servername downloads.claude.ai`:
 
 | `CACHE_FIX_DOWNLOAD_REWRITE` | leaf CN | verify |
@@ -371,12 +418,46 @@ The installed config picks up `CACHE_FIX_PROXY_PORT`, `CACHE_FIX_PROXY_UPSTREAM`
 
 The service runs `cache-fix-proxy server` in the foreground, which is just the proxy without the wrapper-mode claude launcher.
 
-**Manual (any platform):**
+**Wiring the client (bash or zsh):** the service runs only the proxy end. For
+forward mode (install it with `CACHE_FIX_FORWARD_PROXY=on`, see
+[Forward-proxy mode](#forward-proxy-mode-keeps-remote-control-working)), add this
+function to `~/.bashrc` or `~/.zshrc`; the syntax is valid in both. The port is
+the default and the CA is the one the proxy generates on first start under the
+default `CLAUDE_CONFIG_DIR`:
 
 ```bash
-nohup cache-fix-proxy server > /tmp/cache-fix-proxy.log 2>&1 &
-echo 'export ANTHROPIC_BASE_URL=http://127.0.0.1:9801' >> ~/.bashrc
+claude() {
+  local np=${NO_PROXY:-$no_proxy}; np="127.0.0.1,localhost,::1${np:+,$np}"
+  HTTPS_PROXY=http://127.0.0.1:9801 NO_PROXY=$np no_proxy=$np \
+  NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-ca/ca.pem \
+    command claude "$@"
+}
 ```
+
+Sessions Claude Code starts itself never pass through that function. Give them
+the same environment with a launcher, saved as `~/.local/bin/cache-fix-claude`
+and made executable (`chmod +x`):
+
+```sh
+#!/bin/sh
+np=${NO_PROXY:-$no_proxy}; np="127.0.0.1,localhost,::1${np:+,$np}"
+export HTTPS_PROXY=http://127.0.0.1:9801 NODE_EXTRA_CA_CERTS="$HOME/.claude/cache-fix-ca/ca.pem" \
+  NO_PROXY="$np" no_proxy="$np"
+exec "$@"
+```
+
+and named in the `env` block of `settings.json`, by absolute path:
+`{ "env": { "CLAUDE_CODE_PROCESS_WRAPPER": "/absolute/path/to/cache-fix-claude" } }`.
+That is the reliable place: an `export` in an rc file reaches the sessions
+Claude Code starts itself only when its background process was started from a
+shell that read that rc. Behind a TLS-inspecting corporate proxy, use the
+combined file from [Client trust behind a TLS-inspecting corporate
+proxy](#client-trust-behind-a-tls-inspecting-corporate-proxy) in place of
+`ca.pem` in both. If `settings.json` has an `env` block setting
+any of these variables, that block wins over what the function or launcher exports.
+
+Reverse mode (`ANTHROPIC_BASE_URL`, no Remote Control) is the
+[Quick start](#quick-start-proxy-recommended).
 
 ### Docker
 
