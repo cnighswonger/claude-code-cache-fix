@@ -96,6 +96,8 @@ export default {
   async onRequest(ctx) {
     const { body } = ctx;
     if (!Array.isArray(body.messages)) return;
+    // A message-threads server already holds the history; changing it gets `messages_changed`.
+    if (ctx.headers?.["anthropic-beta"]?.includes("message-threads-")) return;
 
     let firstUserIdx = -1;
     for (let i = 0; i < body.messages.length; i++) {

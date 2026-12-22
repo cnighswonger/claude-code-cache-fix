@@ -631,6 +631,32 @@ test("onRequest: skips restore when no snapshot exists for key", async () => {
   }
 });
 
+test("onRequest: under message-threads the shrunk block is left as sent, and the baseline still persists", async () => {
+  const dir = await newTmp();
+  const baseline = makeBaselineBlock(40);
+  const threadsHeaders = { "anthropic-beta": "message-threads-2026-08-12" };
+  const realHome = process.env.HOME;
+  process.env.HOME = dir;
+  try {
+    const run = async (deferredText, headers) => {
+      const ctx = { body: fullBody({ deferredText }), headers, meta: {} };
+      await captureStderr(() => ext.onRequest(ctx));
+      return ctx;
+    };
+    const { key } = (await run(baseline, threadsHeaders)).meta.deferredToolsRestoreStats;
+    const left = await run(makeShrunkBlock(), threadsHeaders);
+    assert.equal(
+      JSON.stringify(left.body.messages),
+      JSON.stringify(fullBody({ deferredText: makeShrunkBlock() }).messages),
+    );
+    assert.deepEqual(left.meta.deferredToolsRestoreStats, { action: "skipped", reason: "message-threads", key });
+    assert.equal((await run(makeShrunkBlock(), {})).body.messages[0].content[0].text, baseline);
+  } finally {
+    process.env.HOME = realHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 // --- Downgrade guard exhaustive boundary cases ---
 
 async function downgradeTest(snapshotLen, currentLen, expectAction) {

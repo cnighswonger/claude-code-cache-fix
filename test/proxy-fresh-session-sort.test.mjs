@@ -237,3 +237,32 @@ test("onRequest: no-op when no user messages", async () => {
   await ext.onRequest(ctx);
   assert.equal(ctx.body.messages.length, 1);
 });
+
+test("onRequest: leaves a message-threads client's history as sent", async () => {
+  const messages = () => [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "<command-name>/clear</command-name>" },
+        { type: "text", text: "first prompt" },
+      ],
+    },
+    { role: "assistant", content: [{ type: "text", text: "reply" }] },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: SR + "The following skills are available\n\n- a: x\n</system-reminder>" },
+        { type: "text", text: "second prompt" },
+      ],
+    },
+  ];
+  const ctx = {
+    body: { messages: messages() },
+    headers: { "anthropic-beta": "context-1m-2025-08-07,message-threads-2026-08-12" },
+    meta: {},
+  };
+
+  await ext.onRequest(ctx);
+
+  assert.equal(JSON.stringify(ctx.body.messages), JSON.stringify(messages()));
+});

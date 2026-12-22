@@ -948,3 +948,32 @@ test("planSanitize: v2 — the LATEST active continuation stays protected even w
   );
   assert.equal(r.droppedV2, 1);
 });
+
+test("onRequest: a message-threads client with hidden thinking keeps its history, outside v2", async () => {
+  const history = () => [
+    { role: "assistant", content: [omitted(), text("a1")] },
+    { role: "user", content: [text("q")] },
+  ];
+  const run = async (display, headers = {}) => {
+    const ctx = {
+      headers: { ...headers, "anthropic-beta": "context-1m-2025-08-07,message-threads-2026-08-12" },
+      body: { thinking: { type: "adaptive", display }, messages: history() },
+      meta: {},
+    };
+    await ext.onRequest(ctx);
+    return ctx;
+  };
+
+  for (const display of ["omitted", "updates"]) {
+    const ctx = await withSanitize(undefined, () => run(display));
+    assert.equal(JSON.stringify(ctx.body.messages), JSON.stringify(history()));
+    assert.deepEqual(ctx.meta._thinkingSanitize, { thinking_blocks_dropped: 0 });
+  }
+  const shown = await withSanitize(undefined, () => run("summarized"));
+  assert.equal(shown.meta._thinkingSanitize.thinking_blocks_dropped, 1);
+  await withV2(async () => {
+    const ctx = await run("omitted", sid("THREADS"));
+    assert.equal(ctx.meta._thinkingSanitize.thinking_blocks_dropped, 1);
+    assert.ok(ctx.meta._thinkingSanitizeV2);
+  });
+});
