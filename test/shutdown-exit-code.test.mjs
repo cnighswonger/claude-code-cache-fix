@@ -835,16 +835,16 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       req.on("error", () => {});
       req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
 
-      // OLDER THAN THE WINDOW before we signal: 6.3s against 4000ms — bounded
-      // below by the `chunks >= 2` premise (two 3s writer ticks = 6s), not by
-      // the window itself. That is the whole premise — a young request is
-      // immune and proves nothing.
+      // OLDER THAN THE WINDOW before we signal: 6.3s against 4000ms, then as
+      // long as the second chunk takes, up to 30s: the writer's 3s ticks start
+      // when the request REACHES the upstream, which a busy host delays. That
+      // is the whole premise — a young request is immune and proves nothing.
       // WAIT ON THE CLOCK, not on a chunk count: the count is satisfied within
       // the first seconds and would signal while the request is still younger
       // than the window, where every implementation keeps it and the case
       // proves nothing. Its own premise caught that.
       const t0 = Date.now();
-      while (Date.now() - t0 < 6_300) await new Promise((r) => setTimeout(r, 100));
+      while (Date.now() - t0 < 6_300 || (chunks < 2 && Date.now() - t0 < 30_000)) await new Promise((r) => setTimeout(r, 100));
       assert.ok(chunks >= 2, "premise: the reply must be delivering before the handover");
       assert.ok(Date.now() - t0 > 4_000,
         "premise: the request must be OLDER than the stall window at the handover");
