@@ -324,16 +324,23 @@ setInterval(() => {}, 1e9);
 // assertion that quotes `{ who: "foreign", code: 129 }` instead of this file
 // dying with it.
 //
-// THREE STRANGERS. A wildcard listener takes our bind and lsof's address query does not
+// FOUR STRANGERS. A wildcard listener takes our bind and lsof's address query does not
 // match it. One whose command line says `run-service` met the surplus check before the
-// bind, and no fingerprint record is what a first start finds. The wildcard row is Linux
-// only: elsewhere a wildcard listener may not refuse our bind at all.
-for (const [title, host, args, skip] of [
+// bind, and no fingerprint record is what a first start finds. And one on 127.0.0.1 takes
+// a `::` bind, an address lsof will not be asked about. Those two rows are Linux only:
+// elsewhere the two addresses may not refuse each other at all.
+for (const [title, host, args, skip, bind] of [
   ["leaves a listener that is not ours alone and fails naming it", '"127.0.0.1", ', [], false],
   ["fails naming a stranger on the wildcard address too", "", [], process.platform !== "linux"],
   ["fails rather than calling itself surplus to another program's `run-service`",
    '"127.0.0.1", ', ["run-service"], false],
-]) it(title, { skip }, async () => {
+  ["fails naming a stranger on 127.0.0.1 when our bind is `::`",
+   '"127.0.0.1", ', [], process.platform !== "linux", "::"],
+]) it(title, { skip }, async (t) => {
+  if (bind && !await new Promise((r) => {
+    const s = net.createServer().once("error", () => r(false));
+    s.listen(0, bind, () => s.close(() => r(true)));
+  })) return t.skip("no IPv6 on this host");
   const port = await freePort();
   rmSync(join(tmpdir(), `cache-fix-proxy-${port}.sha256`), { force: true });
   const fg = spawn(process.execPath, ["-e",
@@ -345,7 +352,8 @@ for (const [title, host, args, skip] of [
   // Measured at load 94, one 2 s bound lapsed and the case read exit 0 for a stranger.
   const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_SELF_HEAL: "off",
                 CACHE_FIX_PROBE_TIMEOUT_MS: "10000" };
-  for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT"]) delete env[k];
+  for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT", "CACHE_FIX_PROXY_BIND"]) delete env[k];
+  if (bind) env.CACHE_FIX_PROXY_BIND = bind;
   let p, err = "";
   try {
     // BOUNDED, like the stand-in at proxy-holder-handover.test.mjs: a neighbour can
@@ -1157,27 +1165,20 @@ exec '${ps}' "$@"
       // against a change that did exactly what its own message asks for. A test
       // that parses source has to key on something the code cannot legitimately
       // stop containing.
-      // COMMENTS STRIPPED BEFORE BOTH ASSERTIONS, and that is the load-bearing
+      // COMMENTS STRIPPED BEFORE EVERY ASSERTION, and that is the load-bearing
       // half. This case is about what the CODE keys on, and the prose here says
-      // `run-service` a dozen times — against the raw slice the first assertion
-      // passes on the explanation of the rule rather than the rule, whatever the
-      // slice boundary is.
-      //
-      // The brace cut is belt-and-braces on top: `\nfunction ` overshoots into
-      // otherHolderOn's leading comment (5,505 -> 5,809 chars), which widens what
-      // the raw text can match on. Measured after stripping, both landmarks
-      // behave the same; the earlier version of this comment claimed the
-      // landmark was what made the assertion failable, and it is not.
-      // From ourService down: that is where holderPidOn's subcommand test lives.
-      const fn = src.slice(src.indexOf("const ourService"));
-      const rule = fn.slice(0, fn.indexOf("\n}\n") + 3);
-      const code = rule.replace(/\/\/[^\n]*/g, "");
+      // `run-service` a dozen times. The rule's declaration and holderPidOn()'s
+      // own body are read apart: one slice over both is satisfied by the
+      // declaration, with no call in it.
+      const rule = /^const ourService = [^\n]*$/m.exec(src)?.[0] ?? "";
+      const code = (/^function holderPidOn[\s\S]*?\n}/m.exec(src)?.[0] ?? "").replace(/\/\/[^\n]*/g, "");
       // The distinguishing fact is the SUBCOMMAND. `cache-fix-proxy` is our own
       // bin name, so matching it identifies the package, not the role.
-      assert.match(code, /run-service/,
+      assert.match(rule, /run-service/,
         "holder detection does not key on the run-service subcommand, so a plain " +
         "`cache-fix-proxy server` reads as a holder and a deploy silently skips it");
-      assert.ok(!/cache-fix-proxy\b(?!.*run-service)/.test(code),
+      assert.match(code, /\bourService\(/, "holderPidOn() does not ask ourService(), so the key is not used");
+      assert.ok(!/cache-fix-proxy\b(?!.*run-service)/.test(`${rule}\n${code}`),
         "detection still matches the bin name alone — that is what misread pid 15060");
     });
 
@@ -1659,6 +1660,8 @@ exec '${ps}' "$@"
         `node --import /opt/x/register.mjs ${lib}/proxy/server.mjs`,
         `node --require dotenv/config ${lib}/proxy/server.mjs`,
         "node -r tsx proxy/server.mjs",
+        `node -r /a b/x.js ${lib}/proxy/server.mjs`,
+        "node -r ./x.js proxy/server.mjs",
         `${herd}/bin/node ${herd}/bin/cache-fix-proxy run-service`,
         `${herd}/bin/node ${herd}/lib/node_modules/claude-code-cache-fix/proxy/server.mjs`,
         `node ${lib}/bin/gap-relay.mjs`,
@@ -1673,6 +1676,9 @@ exec '${ps}' "$@"
         "node /srv/app --dir /srv/cache-fix-proxy",
         "node --require /srv/x/proxy/server.mjs /srv/app.js",
         "node -r /srv/x/proxy/server.mjs /srv/app.js",
+        // A module name holds no blank, so it cannot swallow the script after it.
+        "node -r dotenv/config app.js /srv/cache-fix-proxy",
+        "node --import tsx server.ts --root /srv/cache-fix-proxy",
         "node -e setInterval /srv/cache-fix-proxy",
         "bash /home/u/run-service.sh",
         "vim proxy/server.mjs",

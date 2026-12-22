@@ -535,8 +535,9 @@ function holderVerdict(port, pid) {
 const IN_PATH = String.raw`(?:[^ ]|(?<!\.[cm]?js) (?![/-]))`;
 const OUR_CMD = new RegExp(
   String.raw`^(?:/${IN_PATH}*/|[^ ]*/)?node(?:js)?(?:-?\d+(?:\.\d+)*)?` +
-  // Options: these three take the next word; with `-e` or `-p` there is no script.
-  String.raw`(?: (?:-r|--require|--import) ${IN_PATH}+?| (?!-(?:r|e|p|pe|-require|-import|-eval|-print)(?: |$))-[^ ]*)*` +
+  // Options: these three take the next word, with blanks in it only when it is an absolute
+  // path; with `-e` or `-p` there is no script.
+  String.raw`(?: (?:-r|--require|--import) (?:/${IN_PATH}+?|[^ /][^ ]*)| (?!-(?:r|e|p|pe|-require|-import|-eval|-print)(?: |$))-[^ ]*)*` +
   // The script: a path with blanks in it is absolute.
   String.raw` (?:/${IN_PATH}*/|(?!-)[^ ]*/)?` +
   String.raw`(?:proxy/server\.mjs|bin/(?:claude-via-proxy|gap-relay)\.mjs|cache-fix-proxy)(?=\s|$)`);
@@ -556,13 +557,14 @@ function holderPidOn(port) {
     out = probe("lsof", ["-nP", "-t", `-iTCP@${lsofAddr()}:${port}`, "-sTCP:LISTEN"]);
   } catch (e) { if (couldNotLook(e)) return null; }
   // A LISTENER ON `*` TAKES OUR BIND TOO, and the address query does not match it. Asked
-  // by port, only `*` is kept: a listener on another address does not block us.
+  // by port, only `*` is kept: a listener on another address does not block us. When we
+  // bind `::` every address does, and lsof takes no `[::]` to ask about, so all are kept.
   if (!out) {
     try {
       let pid;
       for (const line of probe("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpn"]).split("\n")) {
         if (line[0] === "p") pid = line.slice(1);
-        else if (line === `n*:${port}`) out += `${pid}\n`;
+        else if (line[0] === "n" && (line === `n*:${port}` || bindAddr() === "::")) out += `${pid}\n`;
       }
     } catch { return null; }
   }
