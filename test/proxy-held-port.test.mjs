@@ -45,6 +45,13 @@ const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", 
 // them, so the body is tested before the code.
 const OUTAGE = { REFUSED: "refused", RESET: "reset", DEGRADED: "degraded" };
 function classify(body) {
+  // A NUMBER IS NOT AN OUTAGE, AND MUST NOT BE A TypeError EITHER. Six of this
+  // file's seven probes resolve `ERR:${e.code}`; the seventh resolves a bare
+  // statusCode on success, and its caller filters out 200 and hands the rest
+  // here. Measured on CI Node 22: one 502 reached this line and the case died
+  // as `body.startsWith is not a function` — a crash where the answer is
+  // simply "that was a reply, not an outage".
+  if (typeof body !== "string") return null;
   if (!body.startsWith("ERR:")) return null;
   if (/"carrying"\s*:\s*"gap-relay"/.test(body)) return null;
   if (/"status"\s*:\s*"degraded"/.test(body)) return OUTAGE.DEGRADED;
@@ -121,7 +128,10 @@ async function freePort() {
 // booted two real proxies at once. Identical on any box with 4+ cores, which is
 // why it survived every local run. Arithmetic, not a CI fix: it was proposed as
 // one and suite-collection.test.mjs records that hypothesis REJECTED.
-const CONCURRENCY = Math.max(1, Math.floor(availableParallelism() / 2));
+//
+// CAPPED AT 4 TOO: the cases share one event loop and block it with synchronous
+// pgrep/ps/lsof, so at 24 the file alone went red by starving itself (not at 8 or 4).
+const CONCURRENCY = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
 
 describe("held port (CACHE_FIX_HOLD_PORT)", { concurrency: CONCURRENCY }, () => {
 // The default is declared in proxy/config.mjs and repeated in the launcher.
@@ -300,6 +310,62 @@ setInterval(() => {}, 1e9);
   } finally {
     try { victim.kill("SIGKILL"); } catch { }
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// THE LAUNCHER'S SIDE OF THE SAME HAZARD. holderPidOn() handed back the pid of
+// ANY listener, so a run-service that lost its bind to a stranger sent SIGHUP to
+// it — and node's default for SIGHUP is to die. Measured: a neighbouring test
+// file's in-process upstream took the number freePort() had released, and the
+// runner exited 129 at 1537 ms with `release <- takeOver` on the stack. In
+// production it is any unrelated program on the configured port.
+//
+// A CHILD holds the port, and answers SIGHUP with exit 129, so the fault is an
+// assertion that quotes `{ who: "foreign", code: 129 }` instead of this file
+// dying with it.
+it("leaves a listener that is not ours alone and fails naming it", async () => {
+  const port = await freePort();
+  const fg = spawn(process.execPath, ["-e",
+    `process.on("SIGHUP", () => process.exit(129));
+     require("node:net").createServer(() => {}).listen(${port}, "127.0.0.1", () => console.log("up"));`],
+    { stdio: ["ignore", "pipe", "ignore"] });
+  // PROBE BOUND RAISED: a `ps` that times out is "cannot tell" (exit 0, the other branch).
+  // Measured at load 94, one 2 s bound lapsed and the case read exit 0 for a stranger.
+  const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_SELF_HEAL: "off",
+                CACHE_FIX_PROBE_TIMEOUT_MS: "10000" };
+  for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT"]) delete env[k];
+  let p, err = "";
+  try {
+    // BOUNDED, like the stand-in at proxy-holder-handover.test.mjs: a neighbour can
+    // take the number freePort() released, and fg then dies on EADDRINUSE having
+    // printed nothing (its stderr is ignored), which would hang this case for ever.
+    await new Promise((res, rej) => {
+      fg.stdout.once("data", res);
+      fg.once("exit", () => rej(new Error(`the stand-in listener died before it listened on ${port}`)));
+      setTimeout(() => rej(new Error("stand-in listener never came up")), 10_000).unref();
+    });
+    p = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "ignore", "pipe"] });
+    p.stderr.on("data", (d) => { err += d; });
+    // Bounded on what ends the case, not on a sleep: the launcher closing, or the
+    // stranger dying (the defect), whichever comes first.
+    const ended = await Promise.race([
+      new Promise((r) => p.on("close", (code) => r({ who: "run-service", code }))),
+      new Promise((r) => fg.on("exit", (code, signal) => r({ who: "foreign", code, signal }))),
+      new Promise((r) => setTimeout(() => r({ who: "timeout" }), 25_000)),
+    ]);
+    assert.equal(ended.who, "run-service",
+      `the launcher signalled a listener that is not ours: ${JSON.stringify(ended)}`);
+    assert.equal(ended.code, 1, `run-service exited ${ended.code}: a port held by a stranger is a failure, ` +
+      `not "nothing to do". stderr: ${err.slice(-400)}`);
+    assert.equal(err.split(`${port} is held by a process that is not one of ours`).length - 1, 1,
+      `the refusal must be said once, naming the port. stderr: ${err.slice(-400)}`);
+    assert.ok(await new Promise((r) => net.connect(port, "127.0.0.1").once("connect", function () { this.destroy(); r(true); })
+                                          .once("error", () => r(false))),
+      "the stranger no longer listens on its port");
+  } finally {
+    try { p?.kill("SIGKILL"); } catch { }
+    try { fg.kill("SIGKILL"); } catch { }
+    for (const q of onPort(port)) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
   }
 });
 
@@ -969,6 +1035,97 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       }
     });
 
+    // A `ps` THAT COULD NOT LOOK IS NOT "NOT A HOLDER". The deploy asks the
+    // incumbent's command line to pick SIGUSR2 (the holder hands its socket on)
+    // over SIGHUP (the port is unowned until the new child boots). The second
+    // such `ps` the deploy asks about the holder is that question, and every
+    // second one after it when it asks again. The first is holderPidOn()'s,
+    // which decides whether the holder can be named at all.
+    for (const [title, hangs, handsOn] of [
+      ["hands an older holder's port on although its `ps` of the holder hangs", '[ "$n" -eq 2 ]', true],
+      ["hands an older holder's port on although the look that names it hangs", '[ "$n" -eq 1 ]', true],
+      ["signals nothing when its `ps` of the holder hangs on every ask",
+       '[ "$n" -ge 2 ] && [ $((n % 2)) -eq 0 ]', false],
+    ]) it(title, async () => {
+      const port = await freePort();
+      const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
+                    CACHE_FIX_PROBE_TIMEOUT_MS: "5000" };
+      for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT"]) delete env[k];
+      const get = () => new Promise((res) => {
+        http.get({ host: "127.0.0.1", port, path: "/health", agent: false, timeout: 3_000 }, (r) => {
+          r.resume(); r.on("end", () => res(r.statusCode));
+        }).on("error", (e) => res(e.code))
+          .on("timeout", function () { this.destroy(); res("ETIMEDOUT"); });
+      });
+      const fault = mkdtempSync(join(tmpdir(), "ccf-takefault-"));
+      const ps = env.PATH.split(":").map((d) => join(d, "ps")).find((p) => existsSync(p));
+      writeFileSync(join(fault, "ps"), `#!/bin/sh
+if [ -e '${fault}/holder' ]; then
+  H=$(cat '${fault}/holder')
+  case "$*" in
+    "-p $H -o command="|"-o command= -p $H")
+      echo . >> '${fault}/asked'
+      n=$(wc -l < '${fault}/asked')
+      if ${hangs}; then : > '${fault}/hung'; exec sleep 30; fi ;;
+  esac
+fi
+exec '${ps}' "$@"
+`, { mode: 0o755 });
+      const old = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: "ignore" });
+      let taker = null, warned = "", probing = false, pump = null;
+      try {
+        for (const by = Date.now() + 60_000; await get() !== 200 && Date.now() < by;) {
+          await new Promise((r) => setTimeout(r, 200));
+        }
+        assert.equal(await get(), 200, "the old holder never came up");
+        // What makes it an OLDER deploy: its published build is not ours.
+        writeFileSync(join(tmpdir(), `cache-fix-proxy-${port}.sha256`), "an older build");
+        writeFileSync(join(fault, "holder"), String(old.pid));
+
+        let refused = 0;
+        probing = true;
+        pump = (async () => {
+          while (probing) {
+            await new Promise((r) => {
+              const c = net.connect(port, "127.0.0.1");
+              c.on("connect", () => { c.destroy(); r(); });
+              c.on("error", (e) => { if (e.code === "ECONNREFUSED") refused++; r(); });
+            });
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        })();
+        taker = spawn(process.execPath, [launcherPath, "run-service"],
+                      { env: { ...env, PATH: `${fault}:${env.PATH}` }, stdio: ["ignore", "ignore", "pipe"] });
+        taker.stderr.on("data", (d) => { warned += d; });
+        // Exit 0 is the handover's end; a taker that released the holder instead
+        // binds the port itself and stays.
+        for (const by = Date.now() + 60_000; taker.exitCode === null && !refused && Date.now() < by;) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        probing = false;
+        await pump;
+        assert.ok(existsSync(join(fault, "hung")), "the fault never fired, so no probe failed here");
+        assert.deepEqual({ refused, taker: taker.exitCode }, { refused: 0, taker: 0 },
+          "a `ps` that hung sent the deploy the release route: the port refused connects " +
+          `while nobody owned it; taker stderr ${JSON.stringify(warned.slice(-400))}`);
+        assert.equal(await get(), 200, "nothing served the port afterwards");
+        // The handover retires the old holder; an unreadable one is left as it was.
+        for (const by = Date.now() + 15_000; handsOn && old.exitCode === null && Date.now() < by;) {
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.equal(old.exitCode !== null || old.signalCode !== null, handsOn,
+          `the old holder is ${handsOn ? "still there" : "gone"}; taker stderr ${JSON.stringify(warned.slice(-400))}`);
+        if (!handsOn) assert.match(warned, /could not identify its holder; leaving the port alone\. .*may NOT have taken effect/);
+      } finally {
+        probing = false;
+        await pump;
+        // SIGHUP releases and does not self-heal; the successor is nobody's child.
+        for (const p of [taker, old]) p?.kill("SIGHUP");
+        for (const p of onPort(port)) { try { process.kill(Number(p), "SIGHUP"); } catch {} }
+        rmSync(fault, { recursive: true, force: true });
+      }
+    });
+
     // The rule that decides "is this incumbent one of ours". Asserted on the
     // REAL argv rather than by spawning a lookalike: the incumbent a deploy
     // meets is launched through the npm-global symlink, so `ps` reports
@@ -1019,8 +1176,10 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     // a MaxListenersExceededWarning as the only clue.
     it("supervises exactly one proxy after taking the port over", async () => {
       const port = await freePort();
+      // PROBE BOUND RAISED, as at the stranger case: a `ps` that times out reads "cannot tell",
+      // and the taker then exits 0 having signalled nothing (measured under load).
       const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
-                    CACHE_FIX_SELF_HEAL: "off" };
+                    CACHE_FIX_SELF_HEAL: "off", CACHE_FIX_PROBE_TIMEOUT_MS: "10000" };
       for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT"]) delete env[k];
       // 200 OR IT IS NOT THE PROXY. A standby relay carrying this address answers
       // /health with a 503 and a JSON body of its own, and a helper that returned
@@ -1031,8 +1190,11 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         http.get({ host: "127.0.0.1", port, path: "/health", timeout: 3_000 }, (r) => {
           let b = ""; r.on("data", (d) => (b += d));
           r.on("end", () => res(r.statusCode === 200 ? b : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
-        }).on("error", (e) => res(`ERR:${e.code}`));
+        }).on("error", (e) => res(`ERR:${e.code}`))
+          // `timeout:` alone only emits; without this a wedged socket never settles.
+          .on("timeout", function () { this.destroy(); res("ERR:ETIMEDOUT"); });
       });
+      const bootAt = Date.now();
       const old = spawn(process.execPath, [launcherPath, "server"], { env, stdio: ["ignore", "pipe", "pipe"] });
       let warned = "";
       let taker = null;
@@ -1047,6 +1209,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // listening, so a probe that begins afterwards measures nothing.
         // agent:false, a fresh connection each time: what is under test is
         // whether the ADDRESS ever refuses, and a pooled socket would not ask.
+        const bootMs = Date.now() - bootAt;   // this box's own node boot, at this load, seconds before the takeover
         let stop = false, served = 0;
         const refused = [];
         const once = () => new Promise((res) => {
@@ -1056,7 +1219,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
                    // hide exactly the loss this sampler exists to count.
                    (r) => { let b = ""; r.on("data", (d) => (b += d));
                             r.on("end", () => res(r.statusCode === 200 ? "ok" : `ERR:${r.statusCode} ${b.slice(0, 160)}`)); })
-            .on("error", (e) => res(`ERR:${e.code}`));
+            .on("error", (e) => res(`ERR:${e.code}`))
+            .on("timeout", function () { this.destroy(); res("ERR:ETIMEDOUT"); });
         });
         const pump = (async () => {
           while (!stop) {
@@ -1069,15 +1233,36 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
 
         taker = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
         taker.stderr.on("data", (d) => { warned += d.toString(); });
-        // Past the retry ladder, so a per-attempt spawn would have happened.
-        await new Promise((r) => setTimeout(r, 3_000));
+        const ctx = () => `taker exit=${taker.exitCode}, stderr tail ${JSON.stringify(warned.slice(-400))}`;
+        let tookOff = 0;
+        taker.on("exit", () => { tookOff = Date.now(); });
+        // THE EVENT, NOT A CLOCK, in two waits so a failure names the one that did not
+        // happen. A taker gone 2 s (an incumbent mid-drain gets that) with its event still
+        // absent never delivers it: stop paying the ceiling. The sampler runs through both,
+        // so `served` and `refused` cover the whole window.
+        const waitFor = async (pred, ms) => {
+          for (const end = Date.now() + ms; Date.now() < end; await new Promise((r) => setTimeout(r, 100))) {
+            if (await pred()) return true;
+            if (tookOff && Date.now() > tookOff + 2_000) break;
+          }
+          return false;
+        };
+        // (a) the taker's node boot (15 s, as `up`) + 11 lsof/ps probes before its SIGHUP (measured) at 10 s each (this case's PROBE_TIMEOUT) + 5 s drain
+        const letGo = await waitFor(() => (old.exitCode ?? old.signalCode) !== null, 15_000 + 11 * 10_000 + 5_000);
+        // (b) release()'s 20 s to win the bind, plus a boot. `old` is gone, so a 200 is the new holder's.
+        let back = "";
+        const answered = letGo && await waitFor(async () => !(back = await get()).startsWith("ERR:"), 30_000);
         stop = true; await pump;
 
-        assert.ok(served > 0, "no request succeeded at all — the probe measured nothing");
+        assert.ok(served > 0, `no request succeeded at all — the probe measured nothing; ${ctx()}`);
 
         // A CROSS-TREE TAKEOVER CANNOT BE FREE IN NODE, so this bounds the
-        // outage rather than forbidding it — and the bound is what catches a
-        // regression that turns a blip into an outage.
+        // outage rather than forbidding it. Two bounds, two failures: the 30 s
+        // ceiling catches a stranded address (it never answers), the outage
+        // bound catches a blip that became an outage (it answers, late). The
+        // outage bound is 3x the incumbent's own boot measured above, floor 4 s:
+        // a refusal waits on a node boot, and a loaded box boots in 5 to 8 s, so
+        // a fixed 4 s read a loaded boot as a stranded address.
         //
         // Why zero is unreachable here. The socket survives its listener's
         // death (measured: parent binds, child listens, child SIGKILLed, port
@@ -1092,16 +1277,16 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // unowned until our child boots. The zero-loss paths are the ones that
         // never change process tree — the holder restarting its own child, and
         // the proxy handing its socket to its own successor.
-        const outage = refused.length
-          ? refused[refused.length - 1].at - refused[0].at
-          : 0;
-        assert.ok(outage < 4_000,
-          `the port was refusing for ${outage}ms across a takeover (${refused.length} of ` +
-          `${served + refused.length} requests: ${[...new Set(refused.map((r) => r.code))].join(", ")}) ` +
-          `— that is past a child's boot, so the takeover did not complete, it ` +
-          `stranded the address`);
-        assert.equal((await get()).startsWith("ERR:"), false,
-          "the port never came back after the takeover");
+        const seen = `${refused.length} of ${served + refused.length} requests refused: ` +
+                     `${[...new Set(refused.map((r) => r.code))].join(", ")}`;
+        assert.ok(letGo, `the incumbent never let go; ${ctx()}`);
+        assert.ok(answered, `the address was stranded after the incumbent left: no 200 within 30s ` +
+                            `(last probe ${back}; ${seen}); ${ctx()}`);
+        const outage = refused.length ? refused[refused.length - 1].at - refused[0].at : 0;
+        const bound = Math.max(4_000, 3 * bootMs);
+        assert.ok(outage < bound,
+          `the port was refusing for ${outage}ms across a takeover, past the ${bound}ms bound ` +
+          `(3x the incumbent's ${bootMs}ms boot, floor 4s; ${seen}) — a blip became an outage; ${ctx()}`);
         // PROXIES, which is what the sentence says. A holder also parents one
         // standby relay, so counting children counts something else.
         // POLL, DO NOT SNAPSHOT. This read used to be a single pgrep taken the
@@ -1148,13 +1333,13 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         }
         // 0 and >1 are DIFFERENT failures and the old message called both a
         // retry storm, which sends the reader at the wrong mechanism.
-        assert.equal(kidCount, 1, kidCount === 0
+        assert.equal(kidCount, 1, (kidCount === 0
           ? `the holder supervises no proxy 10s after the takeover — it never spawned one, `
             + `or the one it spawned died`
           : `the holder supervises ${kidCount} proxies and never settled to one; `
-            + `a bind retry spawned one per attempt`);
+            + `a bind retry spawned one per attempt`) + `; ${ctx()}`);
         assert.ok(!/MaxListenersExceeded/.test(warned),
-          "listen() is still being handed a callback per attempt");
+          `listen() is still being handed a callback per attempt; ${ctx()}`);
       } finally {
         // SIGTERM AND WAIT, before any SIGKILL. SIGKILL cannot be forwarded, so
         // a killed launcher strands its proxy — and that grandchild holds the
@@ -1190,10 +1375,14 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
             if (!Number.isInteger(pid) || pid <= 1) continue;
             // The holder ABOVE the listener, so killing the listener cannot
             // trigger another heal; the listener itself when it has no holder.
+            // A detached successor is reparented to init or a subreaper (systemd
+            // --user, the agent process), so the parent is signalled only when
+            // its own command line is ours.
             let target = pid;
-            try { target = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)],
-                                               { encoding: "utf8" }).trim()) || pid; } catch {}
-            if (target <= 1) target = pid;
+            try {
+              const up = Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).trim());
+              if (up > 1 && OURS.test(cmdOf(up))) target = up;
+            } catch {}
             try { process.kill(target, "SIGTERM"); } catch {}
           }
           await new Promise((r) => setTimeout(r, 800));
@@ -1439,7 +1628,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
 
     it("takes the port from a holder running an older deploy", async () => {
       const src = readFileSync(launcherPath, "utf8");
-      const rule = /function holderPidOn[\s\S]*?\n}/.exec(src)?.[0];
+      // From OUR_CMD down: the rule's "is it ours" test is a module const it reads.
+      const rule = /const OUR_CMD = [^\n]*\n[\s\S]*?function holderPidOn[\s\S]*?\n}/.exec(src)?.[0];
       const fpFns = /function codeFingerprint[\s\S]*?\nfunction runningOurCode[\s\S]*?\n}/.exec(src)?.[0];
       // holderPidOn asks lsof about the address the proxy BINDS, not a literal
       // 127.0.0.1 — the two disagreed under CACHE_FIX_PROXY_BIND and the probe
@@ -1485,6 +1675,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       const sibling = join(srcDir, "upstream.mjs");
       writeFileSync(ours, "// build A\n");
       writeFileSync(sibling, "// helper A\n");
+      // Per-pid `ps` answers a row sets, over decide()'s defaults.
+      let cmds = {};
       const record = join(dir, `cache-fix-proxy-${9901}.sha256`);
       const sha = () => sourceFingerprintSync(srcDir);
 
@@ -1513,6 +1705,10 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
             if (cmd === "pgrep") return "4243\n";
             if (cmd === "ps") {
               const pid = args[args.indexOf("-p") + 1];
+              // `cmds.ppid` answers the `ppid=` look alone, not the `command=` one.
+              const key = args.at(-1) === "ppid=,command=" && "ppid" in cmds ? "ppid" : pid;
+              if (cmds[key] instanceof Error) throw cmds[key];
+              if (key in cmds) return cmds[key];
               if (pid === "4242") return "4241 node /any/proxy/server.mjs\n";
               if (pid === "4241") return "node /usr/local/bin/cache-fix-proxy run-service\n";
               return "node /any/proxy/server.mjs\n";
@@ -1612,6 +1808,35 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         rmSync(record, { force: true });
         assert.equal(decide("4242\n"), "holder",
           "via the parent lookup, an unreadable record did not mean LEAVE ALONE");
+
+        // WHO HOLDS THE PORT, in `ps`'s words: nothing is signalled that is not ours.
+        said.length = 0;
+        // README.md launches `node proxy/server.mjs`, with no `/` before `proxy`.
+        cmds = { 4242: "node proxy/server.mjs\n" };
+        assert.equal(decide("4242\n"), 4242,
+          "`node proxy/server.mjs` is one of ours, and an incumbent that is ours is taken over");
+        cmds = { 4242: "node /x/node_modules/other/bin/cli.mjs\n" };
+        assert.equal(decide("4242\n"), "stranger",
+          "another package's bin/ script was read as ours, so a deploy signals it");
+        // Listeners, but `ps` named none (timed out): cannot tell, never signalled.
+        cmds = { 4241: "", 4242: "" };
+        assert.equal(decide("4241\n4242\n"), null,
+          "no holder's command line readable must be 'cannot tell' (leave it alone)");
+        // AN UNREAD PID MAY BE THE HOLDER, so the listener behind it is not named:
+        // the release route would SIGHUP a holder that could have handed on.
+        cmds = { 4241: Object.assign(new Error("ps hung"), { status: null }) };
+        assert.equal(decide("4241\n4242\n"), null, "a `ps` that could not look still named a pid to signal");
+        cmds = { 4241: Object.assign(new Error("no such pid"), { status: 1 }) };
+        assert.equal(decide("4241\n4242\n"), 4242, "a pid that is gone is an answer, not a failed look");
+        // THE SAME FOR A HOLDER LSOF DID NOT LIST, reached through the parent.
+        assert.equal(decide("4242\n"), 4242, "a parent that is gone is an answer, not a failed look");
+        cmds = { 4241: Object.assign(new Error("ps hung"), { status: null }) };
+        assert.equal(decide("4242\n"), null, "a parent `ps` could not look at may be the holder");
+        cmds = { ppid: Object.assign(new Error("ps hung"), { status: null }) };
+        assert.equal(decide("4242\n"), null, "a listener whose parent went unasked was still named");
+        cmds = {};
+        // POLLED (100 ms for 10 s, 500 ms for 20 s), so silent; the launcher says it once.
+        assert.deepEqual(said, [], "holderPidOn wrote to stderr; its pollers print it once per poll");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }

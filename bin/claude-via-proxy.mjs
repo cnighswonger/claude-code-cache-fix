@@ -523,10 +523,19 @@ function holderVerdict(port, pid) {
   return same !== false ? "holder" : pid;
 }
 
+// One of our listeners in `ps`, by the NAME of an entry point we launch or the npm
+// shim; not any .mjs under a bin/ or proxy/, which signals another package's script.
+// test/proc-helpers.mjs OURS is a different rule for a different job (a test's sweep).
+const OUR_CMD = /(?:^|[\s/])(?:proxy\/server\.mjs|bin\/(?:claude-via-proxy|gap-relay)\.mjs|cache-fix-proxy)(?:\s|$)/;
+// `ps` exiting 1 is its answer (no such pid); any other failure is a look that never happened.
+const couldNotLook = (e) => e.status !== 1;
+
 // Returns "holder" when the owner is a holder of ours (nothing to do), a pid
-// when it is something else we may ask to stop, or null when we cannot tell —
-// and NULL MEANS LEAVE IT ALONE. Signalling a pid we did not identify is how a
-// deploy comes to kill an unrelated service that happened to be on the port.
+// when it is something of ours we may ask to stop, "stranger" when listeners
+// are there and none is ours (a FAILURE: it is never signalled, and null would
+// exit 0), or null when we cannot tell — and NULL MEANS LEAVE IT ALONE.
+// Signalling a pid we did not identify is how a deploy comes to kill an
+// unrelated service that happened to be on the port.
 function holderPidOn(port) {
   let out = "";
   try {
@@ -555,21 +564,30 @@ function holderPidOn(port) {
   // watcher does NOT reach here — it calls codeFingerprint() only; an earlier
   // version of this sentence said it did.)
   //
-  // A miss stays a miss: `ps` failing for a pid means it went away between lsof
-  // and now, and the cache records that as "" so the second reader draws the
-  // same conclusion instead of re-asking a question already answered.
+  // A miss stays a miss: the cache records it as "" so the second reader draws
+  // the same conclusion instead of re-asking a question already answered.
+  // `unread` marks a miss that is not "the pid went away".
   const cmdOf = new Map();
+  let unread = false;
   const psOf = (pid) => {
     if (!cmdOf.has(pid)) {
       let c = "";
-      try { c = probe("ps", ["-p", String(pid), "-o", "command="]); } catch { c = ""; }
+      try { c = probe("ps", ["-p", String(pid), "-o", "command="]); }
+      catch (e) { unread ||= couldNotLook(e); }
       cmdOf.set(pid, c);
     }
     return cmdOf.get(pid);
   };
-  for (const p of pids) {
+  // OURS BY COMMAND LINE, before anything below can name a pid to signal. An
+  // unreadable one (`ps` timed out, the pid went away) is "cannot tell".
+  const mine = pids.filter((p) => OUR_CMD.test(psOf(p)));
+  for (const p of mine) {
     if (/\brun-service\b/.test(psOf(p))) return holderVerdict(port, p);
   }
+  // The unread pid may be the holder: naming the listener behind it would send
+  // the deploy to SIGHUP a holder that could have handed the port on.
+  if (unread) return null;
+  if (!mine.length) return pids.some((p) => psOf(p) !== "") ? "stranger" : null;
   // NOT THE STANDBY, unless it is all there is. lsof returns ascending pid order
   // and the standby is spawned at bind — before the first proxy child — so it is
   // always pids[0]. Measured consequence: a holder SIGKILLed while its child
@@ -580,8 +598,8 @@ function holderPidOn(port) {
   // standby must still be releasable, so it stays eligible when nothing else is.
   // An empty answer means the pid is gone, which is not "a real proxy" — the
   // old code reached the same verdict through its catch.
-  const real = pids.filter((p) => { const c = psOf(p); return c !== "" && !/gap-relay/.test(c); });
-  const pid = (real.length ? real : pids)[0];
+  const real = mine.filter((p) => !/gap-relay/.test(psOf(p)));
+  const pid = (real.length ? real : mine)[0];
   // A holder of ours is running the `run-service` SUBCOMMAND. Nothing weaker
   // works: the rule was "names our launcher and is not server.mjs", and the
   // incumbent a real deploy meets is
@@ -608,23 +626,21 @@ function holderPidOn(port) {
   let cmd = "";
   try {
     cmd = probe("ps", ["-p", String(pid), "-o", "ppid=,command="]);
-  } catch { return pid; }
+  } catch (e) { return couldNotLook(e) ? null : pid; }
   // THE SAME SENTENCE AS ITS TWO SIBLINGS, and it was the one left ungated when
   // they were fixed: "names run-service" is not "is running our code", and the
   // difference is what makes a deploy a deploy instead of a no-op.
   //
-  // NEARLY UNREACHABLE, and the one path is nameable: the loop above tests every
-  // pid and `pid` comes from that same array, so this is only reached when `ps`
-  // throws for it there (fork pressure) and succeeds here. No test drives it;
-  // gating it costs one comparison. An earlier comment called the reachability
-  // unestablished on the strength of a write-probe whose CONTROL also recorded
-  // nothing — void, not negative. Reading settled it.
+  // NEARLY UNREACHABLE: the loop above tests every pid and `pid` comes from that
+  // same array, so this needs `ps` to answer differently here. No test drives
+  // it; gating it costs one comparison.
   if (/\brun-service\b/.test(cmd)) return holderVerdict(port, pid);
   const ppid = Number(cmd.trim().split(/\s+/)[0]);
   if (Number.isInteger(ppid) && ppid > 1) {
-    // Through the same cache: an empty answer is "parent gone", which falls
-    // through exactly as the old catch did.
+    // Through the same cache: an empty answer for a gone parent falls through.
+    // A parent `ps` could not look at may be the holder, so nobody is named.
     if (/\brun-service\b/.test(psOf(ppid))) return holderVerdict(port, ppid);
+    if (unread) return null;
   }
   return pid;
 }
@@ -1595,10 +1611,14 @@ function holdPort(rest) {
     // reach this path when our own bind lost — and we identify the incumbent
     // before signalling, so a second run-service against a healthy holder exits
     // 0 rather than churning it.
-    const takeOver = () => {
+    const takeOver = (asks = 1) => {
+      // takeOver() asks again on a look that could not tell, three asks in all;
+      // release() below looks once.
+      const askAgain = () => asks < 3 ? void setTimeout(takeOver, 500, asks + 1) : leaveAlone();
       const incumbent = holderPidOn(port);
       if (incumbent === "holder") return settle(0);   // ours already; nothing to do
-      if (!incumbent) return settle(0);               // cannot identify it: leave it alone
+      if (incumbent === "stranger") return leaveAlone(incumbent);
+      if (!incumbent) return askAgain();
       // ASK A HOLDER TO HAND THE PORT ON RATHER THAN DROP IT.
       //
       // A holder can spawn our replacement itself and pass it this very socket,
@@ -1610,7 +1630,11 @@ function holdPort(rest) {
       let argv = "";
       try {
         argv = probe("ps", ["-o", "command=", "-p", String(incumbent)]);
-      } catch { }
+      } catch (e) {
+        // COULD NOT LOOK IS NOT "NOT A HOLDER": the release route below leaves
+        // the port unowned. Ask again, then leave it alone.
+        if (couldNotLook(e)) return askAgain();
+      }
       if (argv.includes("run-service")) {
         try { process.kill(incumbent, "SIGUSR2"); } catch { return settle(0); }
         // Confirm it actually happened. An incumbent too old to know SIGUSR2
@@ -1630,12 +1654,25 @@ function holdPort(rest) {
       release();
     };
 
+    // The two answers that leave the port alone, said once here rather than
+    // in the polled holderPidOn(). A stranger fails (1). An unreadable incumbent
+    // exits 0 so a healthy holder of ours under fork pressure does not fail a
+    // start, and says so, since that 0 otherwise reads as "already running it".
+    const leaveAlone = (verdict) => {
+      warn(verdict === "stranger"
+        ? `[cache-fix] ${port} is held by a process that is not one of ours; leaving it alone\n`
+        : `[cache-fix] ${port}: could not identify its holder; leaving the port ` +
+          `alone. If this was a deploy, it may NOT have taken effect.\n`);
+      return settle(verdict === "stranger" ? 1 : 0);
+    };
+
     // The older route: ask the incumbent to let go, then bind what it drops.
     // Whatever arrives here cannot hand a socket on, so the port is unowned for
     // as long as our child takes to boot.
     const release = () => {
       const incumbent = holderPidOn(port);
-      if (incumbent === "holder" || !incumbent) return settle(0);
+      if (incumbent === "holder") return settle(0);
+      if (incumbent === "stranger" || !incumbent) return leaveAlone(incumbent);
       try { process.kill(incumbent, "SIGHUP"); } catch { return settle(0); }
       // Retry the bind until it lands. The incumbent drains first, so this is
       // not a fixed wait — a busy proxy takes longer and we simply keep asking.
@@ -1654,7 +1691,7 @@ function holdPort(rest) {
         if (Date.now() - asked > 500) {
           asked = Date.now();
           const still = holderPidOn(port);
-          if (still && still !== "holder") { try { process.kill(still, "SIGHUP"); } catch { } }
+          if (Number.isInteger(still)) { try { process.kill(still, "SIGHUP"); } catch { } }
         }
         if (Date.now() > deadline) {
           process.stderr.write(
