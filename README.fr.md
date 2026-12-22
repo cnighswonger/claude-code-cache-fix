@@ -954,7 +954,7 @@ L'extension `session-health` observe les conditions qui corrèlent avec le trip 
 
 Sur les chemins rejeu d'historique (resume / `--continue` / auto-compaction / annulation outil parallèle), Claude Code renvoie les tours assistant antérieurs en forme **omise** `{ "type":"thinking", "thinking":"", "signature":"<intact>" }`. L'API rejette le thinking modifié dans le dernier message assistant avec un `400` permanent, ce qui coince la session à chaque tour suivant.
 
-L'extension `thinking-block-sanitize` droppe ces blocs omis.
+L'extension `thinking-block-sanitize` droppe ces blocs omis. Exception : hors `v2`, un client `message-threads-` (`anthropic-beta: message-threads-*`) dont `thinking.display` vaut `omitted` ou `updates` conserve ses blocs thinking vides, car le serveur les détient déjà et en supprimer un casse son préfixe.
 
 **Activé par défaut depuis v4.0.0.**
 
