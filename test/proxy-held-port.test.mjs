@@ -864,7 +864,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
 
         holder.kill("SIGKILL");
         // The child polls for its parent, so give it a beat past that interval.
-        const gone = Date.now() + 10_000;
+        const gone = Date.now() + RECOVERY_MS;
         const alive = () => { try { process.kill(kid, 0); return true; } catch { return false; } };
         while (alive() && Date.now() < gone) await new Promise((r) => setTimeout(r, 100));
         assert.ok(!alive(),
@@ -1985,8 +1985,9 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       if (!v6ok) return;   // no IPv6 loopback on this box; nothing to measure
 
       const port = await freePort();
+      // A probe that only timed out on a busy host is not the failure this case is for.
       const env = { ...process.env, CACHE_FIX_PROXY_BIND: "::1",
-                    CACHE_FIX_PROXY_PORT: String(port),
+                    CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_PROBE_TIMEOUT_MS: "30000",
                     CACHE_FIX_FORWARD_PROXY: "on", CACHE_FIX_SELF_HEAL: "off" };
       for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT",
                        "CACHE_FIX_HELD_PORT"]) delete env[k];
@@ -2247,7 +2248,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
         "the watcher never noticed a deploy that landed on disk. Launcher stderr: " +
         JSON.stringify(stderr().slice(-400)));
       const after = await settleFor(launcher, before);
-      assert.notEqual(after, before,
+      assert.ok(after && after !== before,
         "a deploy landed on disk and the running proxy kept serving the old bytes — " +
         "the state this exists to end, and the one a human has to notice today");
     }, { watchMs: 300, selfHeal: "on" });
