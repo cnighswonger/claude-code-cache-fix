@@ -217,7 +217,8 @@ for (const [scheme, want, name] of [["https", 0x16, "TLS ClientHello"], ["http",
     const caDir = mkdtempSync(join(tmpdir(), "ccf-hop-scheme-"));
     const seen = [];
     const hop = net.createServer((sock) => {
-      sock.once("data", (d) => { seen.push(d[0]); sock.destroy(); });
+      // A `GET ` is a neighbouring file polling this ephemeral port, not the proxy.
+      sock.once("data", (d) => { if (!String(d).startsWith("GET ")) seen.push(d[0]); sock.destroy(); });
       sock.on("error", () => {});
     });
     const hopPort = await listen(hop);
@@ -268,9 +269,12 @@ test("CONNECT traverses the fallback chain when only a fallback is configured", 
   const caDir = mkdtempSync(join(tmpdir(), "ccf-connect-fallback-"));
   const seen = [];
   // The fallback hop. Speaks just enough CONNECT to be chosen and to record it.
+  // Only a CONNECT line is recorded: a neighbouring file polling this ephemeral
+  // port is not the proxy.
   const hop = net.createServer((sock) => {
     sock.once("data", (d) => {
-      seen.push(String(d).split("\r\n")[0]);
+      const line = String(d).split("\r\n")[0];
+      if (line.startsWith("CONNECT ")) seen.push(line);
       sock.write("HTTP/1.1 200 Connection Established\r\n\r\n");
       sock.end();
     });
