@@ -1,4 +1,6 @@
-const TTL_MAIN = (process.env.CACHE_FIX_TTL_MAIN || "1h").toLowerCase();
+import { resolveSessionId } from "./cache-telemetry.mjs";
+
+const TTL_MAIN =(process.env.CACHE_FIX_TTL_MAIN || "1h").toLowerCase();
 const TTL_SUBAGENT = (process.env.CACHE_FIX_TTL_SUBAGENT || "1h").toLowerCase();
 const AGENT_SDK_PREFIX = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
@@ -27,8 +29,8 @@ function injectTtl(block, ttlParam, overwrite) {
   return block;
 }
 
-// A subagent's continue request drops the SDK prefix from its system but keeps the agent-id header, so the
-// id seen with the prefix classifies it. shortcut: capped at 1000 ids in insertion order; an evicted id's continue reads "main".
+// A thread's continue request drops the SDK prefix from its system, so a subagent's class is remembered by agent id,
+// else derived workflow id, else session id. shortcut: capped at 1000 ids in insertion order; an evicted id's continue reads "main".
 const SUBAGENT_IDS = new Set();
 const MAX_SUBAGENT_IDS = 1000;
 
@@ -45,15 +47,17 @@ export default {
 
     let requestType = detectRequestType(body.system);
     const agentId = ctx.headers?.["x-claude-code-agent-id"];
-    if (agentId && requestType === "subagent") {
-      SUBAGENT_IDS.add(agentId);
-      if (SUBAGENT_IDS.size > MAX_SUBAGENT_IDS) SUBAGENT_IDS.delete(SUBAGENT_IDS.values().next().value);
-    } else if (agentId && SUBAGENT_IDS.has(agentId)) requestType = "subagent";
+    const id = agentId || ctx.meta?._workflowAgentId?.id || resolveSessionId(ctx.headers);
+    if (SUBAGENT_IDS.has(id)) requestType = "subagent";
     // Explicit 1h follows the TTL settings, not the request kind: an agent request (header, or a header-less workflow leg) that names none is a light subagent.
     const hasAgent = agentId || ctx.meta?._workflowAgentId;
     if (hasAgent && ctx.meta?._ttlExplicit1h === false) requestType = "subagent";
     // With no agent, an explicit 1h is an SDK client's main session: only its thread create carries the SDK prefix.
     if (!hasAgent && ctx.meta?._ttlExplicit1h) requestType = "main";
+    if (id && requestType === "subagent") {
+      SUBAGENT_IDS.add(id);
+      if (SUBAGENT_IDS.size > MAX_SUBAGENT_IDS) SUBAGENT_IDS.delete(SUBAGENT_IDS.values().next().value);
+    }
     const ttlValue = requestType === "subagent" ? TTL_SUBAGENT : TTL_MAIN;
 
     if (ttlValue === "none") return;

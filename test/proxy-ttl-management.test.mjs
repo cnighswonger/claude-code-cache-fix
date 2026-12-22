@@ -342,6 +342,18 @@ test("ttl-management: a subagent's continue request (no SDK prefix, same agent i
   });
 });
 
+test("ttl-management: a header-less workflow leg's continue keeps the class its create got under the derived id", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    for (const make of [fullCtx, continueCtx]) {
+      const ctx = make(undefined);
+      ctx.meta._workflowAgentId = { id: "wf-thread", parentId: null, source: "cache_fix_derived" };
+      ctx.meta._ttlExplicit1h = true;
+      await mod.onRequest(ctx);
+      assert.deepEqual(ttlsInOrder(ctx.body), ["5m", "5m"]);
+    }
+  });
+});
+
 test("ttl-management: an agent id never seen with the SDK prefix, or no id at all, stays main", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
     await mod.onRequest(fullCtx("agent-a")); // another id is remembered as subagent

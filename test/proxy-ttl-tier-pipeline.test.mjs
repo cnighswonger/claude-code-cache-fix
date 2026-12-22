@@ -299,6 +299,24 @@ test("[pipeline #27] no agent-id header, SDK prefix, no ttl anywhere → subagen
   assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });
 });
 
+test("[pipeline #28] a session with no agent id keeps its create's ttl on its continue; another session keeps main", async () => {
+  const sdk = bareBody();
+  sdk.system[0].text = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const session = (id) => ({ "x-claude-code-session-id": id });
+  await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
+    const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
+    for (const [name, body, headers, want] of [
+      ["create", sdk, session("headless-bare"), "5m"],
+      ["continue", bareBody(), session("headless-bare"), "5m"],
+      ["another session", bareBody(), session("headless-other"), "1h"],
+    ]) {
+      await runOnRequest({ body, headers, meta: {} }, exts);
+      assert.equal(body.system[0].cache_control.ttl, want, name);
+      assert.equal(body.messages[0].content[0].cache_control.ttl, want, name);
+    }
+  });
+});
+
 // --- one message ttl per agent, whatever role carries the client's marker ---
 
 test("[pipeline #26] every message marker takes the agent's ttl, a system-role one too", async () => {
@@ -314,8 +332,8 @@ test("[pipeline #26] every message marker takes the agent's ttl, a system-role o
     ["no thread, user then system role", AGENT, sdk, [msg("user", "a"), msg("system", "hook")], {}, "5m"],
     ["main thread, system role", {}, SYSTEM_PROMPT, [msg("system", "hook")], {}, "1h"],
     // No agent id and an explicit 1h: the main session of an SDK client, whose create alone carries the prefix.
-    ["headless create", {}, sdk, [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
-    ["headless continue", {}, "billing", [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
+    ["headless create", { "x-claude-code-session-id": "headless-1h" }, sdk, [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
+    ["headless continue", { "x-claude-code-session-id": "headless-1h" }, "billing", [msg("system", "hook")], { thread: { id: "t2" } }, "1h"],
   ];
   await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
     const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
