@@ -323,11 +323,23 @@ setInterval(() => {}, 1e9);
 // A CHILD holds the port, and answers SIGHUP with exit 129, so the fault is an
 // assertion that quotes `{ who: "foreign", code: 129 }` instead of this file
 // dying with it.
-it("leaves a listener that is not ours alone and fails naming it", async () => {
+//
+// THREE STRANGERS. A wildcard listener takes our bind and lsof's address query does not
+// match it. One whose command line says `run-service` met the surplus check before the
+// bind, and no fingerprint record is what a first start finds. The wildcard row is Linux
+// only: elsewhere a wildcard listener may not refuse our bind at all.
+for (const [title, host, args, skip] of [
+  ["leaves a listener that is not ours alone and fails naming it", '"127.0.0.1", ', [], false],
+  ["fails naming a stranger on the wildcard address too", "", [], process.platform !== "linux"],
+  ["fails rather than calling itself surplus to another program's `run-service`",
+   '"127.0.0.1", ', ["run-service"], false],
+]) it(title, { skip }, async () => {
   const port = await freePort();
+  rmSync(join(tmpdir(), `cache-fix-proxy-${port}.sha256`), { force: true });
   const fg = spawn(process.execPath, ["-e",
     `process.on("SIGHUP", () => process.exit(129));
-     require("node:net").createServer(() => {}).listen(${port}, "127.0.0.1", () => console.log("up"));`],
+     require("node:net").createServer(() => {}).listen(${port}, ${host}() => console.log("up"));`,
+    ...args],
     { stdio: ["ignore", "pipe", "ignore"] });
   // PROBE BOUND RAISED: a `ps` that times out is "cannot tell" (exit 0, the other branch).
   // Measured at load 94, one 2 s bound lapsed and the case read exit 0 for a stranger.
@@ -1156,7 +1168,8 @@ exec '${ps}' "$@"
       // the raw text can match on. Measured after stripping, both landmarks
       // behave the same; the earlier version of this comment claimed the
       // landmark was what made the assertion failable, and it is not.
-      const fn = src.slice(src.indexOf("function holderPidOn"));
+      // From ourService down: that is where holderPidOn's subcommand test lives.
+      const fn = src.slice(src.indexOf("const ourService"));
       const rule = fn.slice(0, fn.indexOf("\n}\n") + 3);
       const code = rule.replace(/\/\/[^\n]*/g, "");
       // The distinguishing fact is the SUBCOMMAND. `cache-fix-proxy` is our own
@@ -1626,10 +1639,52 @@ exec '${ps}' "$@"
       assert.equal(childEnv("::1").CACHE_FIX_HELD_PORT, "9901");
     });
 
+    // ON THE SHIPPED RULE, lifted: a copy here would stay green while the rule drifted.
+    it("reads as ours only a script of ours that node is running", () => {
+      const decl = /^const IN_PATH = [\s\S]*?^const OUR_CMD = [\s\S]*?;$/m.exec(readFileSync(launcherPath, "utf8"))?.[0];
+      assert.ok(decl, "OUR_CMD is gone: this no longer tests the rule");
+      const OUR_CMD = Function(`${decl}\nreturn OUR_CMD;`)();
+      const lib = "/usr/local/lib/node_modules/claude-code-cache-fix";
+      const herd = "/Users/u/Library/Application Support/Herd/config/nvm/versions/node/v22";
+      const ours = [
+        `/usr/local/bin/node ${lib}/proxy/server.mjs`,
+        "node proxy/server.mjs",
+        `/usr/bin/nodejs ${lib}/proxy/server.mjs`,
+        "node /opt/homebrew/bin/cache-fix-proxy server",
+        `node --max-old-space-size=4096 ${lib}/proxy/server.mjs`,
+        `node --import /opt/x/register.mjs ${lib}/proxy/server.mjs`,
+        `node --require dotenv/config ${lib}/proxy/server.mjs`,
+        "node -r tsx proxy/server.mjs",
+        `${herd}/bin/node ${herd}/bin/cache-fix-proxy run-service`,
+        `${herd}/bin/node ${herd}/lib/node_modules/claude-code-cache-fix/proxy/server.mjs`,
+        `node ${lib}/bin/gap-relay.mjs`,
+        `node ${lib}/bin/claude-via-proxy.mjs run-service`,
+      ];
+      const theirs = [
+        "ssh -N -L 9801:localhost:9801 cache-fix-proxy",
+        "kubectl port-forward svc/cache-fix-proxy 9801:9801",
+        "python3 -m http.server 9801 --directory /srv/cache-fix-proxy",
+        "node /srv/app.js /srv/cache-fix-proxy",
+        "node app.js cache-fix-proxy",
+        "node /srv/app --dir /srv/cache-fix-proxy",
+        "node --require /srv/x/proxy/server.mjs /srv/app.js",
+        "node -r /srv/x/proxy/server.mjs /srv/app.js",
+        "node -e setInterval /srv/cache-fix-proxy",
+        "bash /home/u/run-service.sh",
+        "vim proxy/server.mjs",
+        "/usr/bin/vim /usr/bin/node /srv/proxy/server.mjs",
+        "node --test test/gap-relay-chain.test.mjs",
+      ];
+      // `ps` ends its line with a newline.
+      assert.deepEqual({ missed: ours.filter((c) => !OUR_CMD.test(`${c}\n`)),
+                         claimed: theirs.filter((c) => OUR_CMD.test(`${c}\n`)) },
+                       { missed: [], claimed: [] });
+    });
+
     it("takes the port from a holder running an older deploy", async () => {
       const src = readFileSync(launcherPath, "utf8");
-      // From OUR_CMD down: the rule's "is it ours" test is a module const it reads.
-      const rule = /const OUR_CMD = [^\n]*\n[\s\S]*?function holderPidOn[\s\S]*?\n}/.exec(src)?.[0];
+      // From IN_PATH down: the rule's "is it ours" tests are module consts it reads.
+      const rule = /const IN_PATH = [^\n]*\n[\s\S]*?function holderPidOn[\s\S]*?\n}/.exec(src)?.[0];
       const fpFns = /function codeFingerprint[\s\S]*?\nfunction runningOurCode[\s\S]*?\n}/.exec(src)?.[0];
       // holderPidOn asks lsof about the address the proxy BINDS, not a literal
       // 127.0.0.1 — the two disagreed under CACHE_FIX_PROXY_BIND and the probe
@@ -1677,6 +1732,8 @@ exec '${ps}' "$@"
       writeFileSync(sibling, "// helper A\n");
       // Per-pid `ps` answers a row sets, over decide()'s defaults.
       let cmds = {};
+      // What the by-port look (`-Fpn`) answers when the address look found nothing.
+      let byPort = "";
       const record = join(dir, `cache-fix-proxy-${9901}.sha256`);
       const sha = () => sourceFingerprintSync(srcDir);
 
@@ -1701,7 +1758,13 @@ exec '${ps}' "$@"
       const decide = (lsofOut = "4241\n4242\n") => {
         const fake = {
           execFileSync: (cmd, args) => {
-            if (cmd === "lsof") return lsofOut;
+            if (cmd === "lsof") {
+              const out = args.includes("-Fpn") ? byPort : lsofOut;
+              if (out instanceof Error) throw out;
+              // Finding nothing is exit 1, as lsof has it.
+              if (!out) throw Object.assign(new Error("none"), { status: 1 });
+              return out;
+            }
             if (cmd === "pgrep") return "4243\n";
             if (cmd === "ps") {
               const pid = args[args.indexOf("-p") + 1];
@@ -1709,7 +1772,8 @@ exec '${ps}' "$@"
               const key = args.at(-1) === "ppid=,command=" && "ppid" in cmds ? "ppid" : pid;
               if (cmds[key] instanceof Error) throw cmds[key];
               if (key in cmds) return cmds[key];
-              if (pid === "4242") return "4241 node /any/proxy/server.mjs\n";
+              // As `ps` does it: the parent's pid only when `ppid=` was asked.
+              if (pid === "4242") return `${args.at(-1) === "ppid=,command=" ? "4241 " : ""}node /any/proxy/server.mjs\n`;
               if (pid === "4241") return "node /usr/local/bin/cache-fix-proxy run-service\n";
               return "node /any/proxy/server.mjs\n";
             }
@@ -1793,12 +1857,10 @@ exec '${ps}' "$@"
         // parent lookup. Each assertion so far ran the two-pid shape (loop);
         // these replay them against the listener-only shape (parent).
         //
-        // THE LISTENER-SELF BRANCH IS DRIVEN BY NEITHER, and it is the one this
-        // change newly gated. That is deliberate and stated at its own line: it
-        // is reachable only when `ps` throws for a pid inside the loop and then
-        // succeeds — measured, reverting it leaves 65/65 green. Gated anyway,
-        // because the cost is one comparison and the wrong answer is a silent
-        // no-op deploy. Do not read the rows below as covering it.
+        // THE LISTENER-SELF BRANCH IS DRIVEN BY NEITHER. It is reachable only when
+        // the `ppid=,command=` look shows a `run-service` of ours that the loop's
+        // `command=` look of the same pid did not: a `ps` that could not look
+        // returns null before it. Do not read the rows below as covering it.
         writeFileSync(record, sha());
         assert.equal(decide("4242\n"), "holder",
           "via the parent lookup, a holder on THIS build was not left alone");
@@ -1834,7 +1896,22 @@ exec '${ps}' "$@"
         assert.equal(decide("4242\n"), null, "a parent `ps` could not look at may be the holder");
         cmds = { ppid: Object.assign(new Error("ps hung"), { status: null }) };
         assert.equal(decide("4242\n"), null, "a listener whose parent went unasked was still named");
+        // A FOREIGN PARENT THAT SAYS `run-service` is not a holder, so it is never named.
+        cmds = { 4241: "bash /home/u/run-service.sh\n" };
+        assert.equal(decide("4242\n"), 4242, "somebody else's `run-service` parent was read as our holder");
         cmds = {};
+        // NOTHING ON OUR ADDRESS: a listener on `*` takes the bind too, one on another address does not.
+        byPort = "p4242\nf21\nn*:9901\n";
+        writeFileSync(record, "an older build");
+        assert.equal(decide(""), 4241, "a listener on `*` was not found");
+        byPort = "p4242\nf21\nn10.0.0.5:9901\n";
+        assert.equal(decide(""), null, "a listener on another address was named");
+        byPort = Object.assign(new Error("lsof hung"), { status: null });
+        assert.equal(decide(""), null, "a by-port look that failed is 'cannot tell'");
+        byPort = "p4242\nf21\nn*:9901\n";
+        assert.equal(decide(Object.assign(new Error("lsof hung"), { status: null })), null,
+          "an address look that failed was followed by another instead of 'cannot tell'");
+        byPort = "";
         // POLLED (100 ms for 10 s, 500 ms for 20 s), so silent; the launcher says it once.
         assert.deepEqual(said, [], "holderPidOn wrote to stderr; its pollers print it once per poll");
       } finally {
@@ -1855,6 +1932,7 @@ exec '${ps}' "$@"
     it("leaves a surplus copy of the SAME build, and replaces an older one", () => {
       const src = readFileSync(launcherPath, "utf8");
       const rule = /function otherHolderOn[\s\S]*?\n}/.exec(src)?.[0];
+      const oursFns = /const IN_PATH = [\s\S]*?const ourService = [^\n]*\n/.exec(src)?.[0];
       const fpFns = /function codeFingerprint[\s\S]*?\nfunction runningOurCode[\s\S]*?\n}/.exec(src)?.[0];
       // THROUGH lsofAddr, not just bindAddr. holderPidOn() calls both, and
       // lifting one left the other a free variable — the fourth time this
@@ -1870,7 +1948,7 @@ exec '${ps}' "$@"
       // otherHolderOn warns through the same shared helper, so it needs the
       // same names — see the note at the holderPidOn case above.
       const warnFns = /function warn\(msg\)[\s\S]*?\n}\n\n[\s\S]*?function warnUncomparable[\s\S]*?\n}/.exec(src)?.[0];
-      assert.ok(rule && fpFns && bindFn && probeFn && warnFns,
+      assert.ok(rule && oursFns && fpFns && bindFn && probeFn && warnFns,
         "otherHolderOn/runningOurCode/bindAddr/probe are gone — this no longer tests the surplus rule");
 
       // A TREE, and the record OUTSIDE it — same two reasons as the
@@ -1916,7 +1994,7 @@ exec '${ps}' "$@"
         // The REAL sourceFingerprintSync, injected: it is a free variable of the
         // lifted source and it is the algorithm this case exists to exercise.
         return Function("execFileSync", "PROXY_DIR", "readFileSync", "createHash", "join", "tmpdir", "process", "sourceFingerprintSync",
-          `${bindFn}${probeFn}\n${warnFns}\n${fpFns}\n${rule}\nreturn otherHolderOn(9901);`)(
+          `${bindFn}${probeFn}\n${warnFns}\n${fpFns}\n${oursFns}${rule}\nreturn otherHolderOn(9901);`)(
             fake, proxyDir, readFileSync, createHash, () => record, () => dir, proc, sourceFingerprintSync);
       };
       const decide = () => decideWith(srcDir);
