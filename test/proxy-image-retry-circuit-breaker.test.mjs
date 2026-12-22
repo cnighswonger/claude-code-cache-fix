@@ -205,7 +205,11 @@ test("retry past cool-off window → forwards (entry has expired)", async () => 
   assert.equal(result, undefined);
 });
 
-test("sliding window: each fire extends cool-off from latest suppressed attempt", async () => {
+test("sliding window: each fire extends cool-off from latest suppressed attempt", async (t) => {
+  // The clock is driven, not slept on: a sleep that returns late on a busy
+  // host outlives the cool-off. The extension reads only Date.now.
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
   process.env.CACHE_FIX_IMAGE_RETRY_COOLOFF_MS = "200";
   const body = makeBody({ messages: [userMessage([imageBlock(IMG_A_B64)])] });
   const reqCtx0 = ctxFor({ body });
@@ -215,13 +219,13 @@ test("sliding window: each fire extends cool-off from latest suppressed attempt"
   // Three retries inside the cool-off, each at 100ms cadence. With a sliding
   // window each retry refreshes lastFailureAt, so the entry never expires.
   for (let i = 0; i < 3; i++) {
-    await new Promise((r) => setTimeout(r, 100));
+    now += 100;
     const result = await ext.onRequest(ctxFor({ body: makeBody({ messages: [userMessage([imageBlock(IMG_A_B64)])] }) }));
     assert.equal(result?.skip, true, `retry ${i + 1} should short-circuit under sliding window`);
   }
 
-  // Now wait past the cool-off; entry should expire.
-  await new Promise((r) => setTimeout(r, 250));
+  // Now move past the cool-off; entry should expire.
+  now += 250;
   const final = await ext.onRequest(ctxFor({ body: makeBody({ messages: [userMessage([imageBlock(IMG_A_B64)])] }) }));
   assert.equal(final, undefined);
 });
