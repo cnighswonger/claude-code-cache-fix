@@ -654,8 +654,11 @@ describe("holder handover (SIGUSR2)", () => {
       // follows is pure timing — this box coalesces the writes and never split
       // it in any local run, while CI node 22 did: "write after end",
       // ERR_STREAM_WRITE_AFTER_END, thrown from this handler (run 31146142838).
-      let answered = false;
+      let answered = false, ours;
       s.on("data", (d) => {
+        // A first read of `GET ` is a neighbouring file polling this port, not the relay.
+        ours ??= !String(d).startsWith("GET ");
+        if (!ours) return s.destroy();
         if (head.length < 200) head += d.subarray(0, 200);
         bytes += d.length;
         if (!answered && bytes >= BODY) {

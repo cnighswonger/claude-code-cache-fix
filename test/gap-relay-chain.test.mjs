@@ -72,7 +72,8 @@ const authHop = async (user, pass, seen) => {
     c.once("data", (d) => {
       const req = String(d);
       const got = /^proxy-authorization:[ \t]*(.+)$/im.exec(req);
-      seen.push(got ? got[1].trim() : null);
+      // A `GET ` is a neighbouring file polling this ephemeral port: answered, not recorded.
+      if (!req.startsWith("GET ")) seen.push(got ? got[1].trim() : null);
       c.write(got && got[1].trim() === want
         ? "HTTP/1.1 200 Connection Established\r\n\r\n"
         : "HTTP/1.1 407 Proxy Authentication Required\r\n" +
@@ -482,7 +483,8 @@ test("a CONNECT split across TCP segments still routes, and still carries its ho
 // BOTH POLARITIES, so a change that made everything TLS would fail the control.
 const firstByteHop = async (seen) => {
   const s = net.createServer((c) => {
-    c.once("data", (d) => { seen.push(d[0]); c.destroy(); });
+    // A `GET ` is a neighbouring file polling this ephemeral port, not the relay.
+    c.once("data", (d) => { if (!String(d).startsWith("GET ")) seen.push(d[0]); c.destroy(); });
     c.on("error", () => {});
   });
   await new Promise((r) => s.listen(0, "127.0.0.1", r));
