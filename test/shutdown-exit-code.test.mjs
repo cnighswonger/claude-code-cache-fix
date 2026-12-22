@@ -96,18 +96,6 @@ function exitOf(proc) {
     30_000, proc, "the proxy never exited");
 }
 
-// "exit" can arrive before the child's stderr has been read to its end, so a
-// case that asserts on the last lines waits for the stream too. Bounded, and it
-// resolves either way: a surviving grandchild holds the pipe open, and the
-// assertion should then run on what did arrive.
-function stderrEnd(proc) {
-  return new Promise((resolve) => {
-    if (proc.stderr.readableEnded) return resolve();
-    const t = setTimeout(resolve, 5_000);
-    proc.stderr.once("end", () => { clearTimeout(t); resolve(); });
-  });
-}
-
 // An upstream that accepts and never replies: the response stays OWED with
 // headersSent false and bytesWritten 0, which is the shape a ceiling waits out
 // and a stall test ends. The sockets are tracked because close() alone WAITS
@@ -142,6 +130,18 @@ async function sseUpstream({ everyMs = 100, stallHeader = null } = {}) {
   });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));
   return { port: srv.address().port, close: () => new Promise((r) => srv.close(r)) };
+}
+
+// "exit" can arrive before the child's stderr has been read to its end, so a
+// case that asserts on the last lines waits for the stream too. Bounded, and it
+// resolves either way: a surviving grandchild holds the pipe open, and the
+// assertion should then run on what did arrive.
+function stderrEnd(proc) {
+  return new Promise((resolve) => {
+    if (proc.stderr.readableEnded) return resolve();
+    const t = setTimeout(resolve, 5_000);
+    proc.stderr.once("end", () => { clearTimeout(t); resolve(); });
+  });
 }
 
 describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
@@ -1639,8 +1639,9 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
 
       await new Promise((r) => setTimeout(r, 600));   // let it go quiet
+      const exited = exitOf(proc);
       proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
+      await exited;
       await stderrEnd(proc);
 
       const line = stderr().match(/shutdown: forcing close.*/)?.[0] ?? "";
@@ -1900,8 +1901,9 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       // budget, so the drain ends CLEAN with something having been at risk.
       await withDeadline(arrived, 10_000, proc,
         "premise: nothing was owed to signal about, the upstream did not receive the request");
+      const exited = exitOf(proc);
       proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
+      await exited;
       await stderrEnd(proc);
 
       const err = stderr();
@@ -2050,8 +2052,9 @@ describe("SIGTERM exit code", { concurrency: CONCURRENCY }, () => {
       assert.ok(Date.now() - lastAt < 2_000,
         "premise: the fixture stopped streaming on its own, so there is a real silence");
 
+      const exited = exitOf(proc);
       proc.kill("SIGTERM");
-      await new Promise((r) => proc.once("exit", r));
+      await exited;
       await stderrEnd(proc);
 
       const line = stderr().match(/shutdown: forcing close.*/)?.[0] ?? "";
