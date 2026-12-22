@@ -10,8 +10,9 @@
 //      (nothing written to the wire yet) -- covers both a hop that resets the
 //      CONNECT before replying and a reused socket the peer already reset
 //      (req.reusedSocket + ECONNRESET, Node's own documented idiom).
-//  (2) an Agent idle timeout well under the hop's idle 300s, so a keep-alive socket
-//      idle that long is destroyed and never handed back out for reuse.
+//  (2) an Agent idle timeout well under the 300 s after which the hop closes
+//      an idle connection, so a keep-alive socket idle that long is destroyed
+//      and never handed back out for reuse.
 //
 // Case 1 goes through test/fixtures/resetting-hop.mjs, a CONNECT-relay stub
 // standing in for that hop; cases 2/3 dial a raw backend directly --
