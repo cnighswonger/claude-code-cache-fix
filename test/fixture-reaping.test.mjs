@@ -36,7 +36,7 @@ describe("fixture reaping", () => {
      { skip: !existsSync("/proc/net/tcp") && "no /proc on this host" }, async () => {
     const dir = mkdtempSync(join(tmpdir(), "ccf-probe-"));
     mkdirSync(join(dir, "bin"), { recursive: true });
-    // One process, two listeners: ours by path, and a stranger's it spawns.
+    // Two listening processes: one whose path matches OURS, one that does not.
     const server = `require("node:net").createServer().listen(0, "127.0.0.1", ` +
       `function () { console.log(this.address().port); });`;
     const script = join(dir, "bin", "listener.mjs");

@@ -26,13 +26,13 @@ import net from "node:net";
 // binaries have.
 export const OURS = /\/(?:bin|proxy)\/[\w.-]+\.mjs\b/;
 
+// Read from /proc where there is one: a shell-out blocks the runner's event loop,
+// and on a loaded host ps and lsof blocked 116 s of one test file's 136 s.
+const PROC = existsSync("/proc/net/tcp");
+
 // The command line of a pid, or "" if it is gone. Every case has to tell a
 // holder from a proxy from a standby relay, and they are only distinguishable
 // by what they are running.
-// Read from /proc where there is one: a shell-out blocks the runner's event loop,
-// and on a loaded host ps and lsof blocked 122 s of one test file's 136 s.
-const PROC = existsSync("/proc/net/tcp");
-
 export const cmdOf = (pid) => {
   if (PROC) {
     try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim(); }
