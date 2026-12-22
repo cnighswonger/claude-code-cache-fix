@@ -320,7 +320,7 @@ let _lastPruneMs = 0;
 
 // Read at prune time, like logPath(). Only a positive whole number of days,
 // surrounding whitespace aside, turns the prune on. Anything else is null (off),
-// so a typo never deletes rows.
+// so a malformed value never deletes rows.
 export function retentionDays() {
   const raw = process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS?.trim();
   return /^\d+$/.test(raw) && Number(raw) > 0 ? Number(raw) : null;

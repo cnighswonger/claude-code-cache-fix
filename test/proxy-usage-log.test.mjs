@@ -1369,17 +1369,21 @@ test("retention: without a value nothing is pruned, and one set later in the sam
     const old = JSON.stringify({ v: 1, ts: isoAgo(Date.now(), 400) }) + "\n";
     await writeFile(path, old);
     const { ino } = await stat(path);
+    // A dead pid's set-aside: any prune that runs folds it back, so off leaves it.
+    const leftover = `${path}.prune-2147483647-0badc0de`;
+    await writeFile(leftover, old);
     let before = old;
     try {
       for (const raw of [undefined, "", "30abc"]) {
         if (raw !== undefined) process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS = raw;
         await emitRow(mod);
         await new Promise((r) => setTimeout(r, 200)); // time for a wrongly started prune
+        assert.equal(await readFile(leftover, "utf8").catch(() => null), old, `raw=${raw}: the set-aside was touched`);
         const text = await readFile(path, "utf8");
         assert.ok(text.startsWith(before), `raw=${raw}: the bytes already there changed`);
         assert.equal(text.slice(before.length).split("\n").length, 2, `raw=${raw}: one row appended`);
         assert.equal((await stat(path)).ino, ino, `raw=${raw}: the file was renamed away`);
-        assert.deepEqual(await readdir(dirname(path)), ["usage.jsonl"], `raw=${raw}`);
+        assert.deepEqual((await readdir(dirname(path))).sort(), ["usage.jsonl", "usage.jsonl.prune-2147483647-0badc0de"], `raw=${raw}`);
         before = text;
       }
       process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS = "30";

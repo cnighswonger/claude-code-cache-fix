@@ -1219,7 +1219,7 @@ export CACHE_FIX_THINKING_DISPLAY=disabled
 
 ### `usage-log` 확장 및 `MeterRowSchema v:1` 와이어 포맷
 
-`usage-log` 확장(프록시/extensions.json을 통해 선택적)은 `~/.claude/usage.jsonl`에 API 응답당 하나의 JSON 라인을 추가합니다. 행 형식은 `MeterRowSchema v:1`입니다 — [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter)의 엄격한 스키마로 유효성 검사된 크로스-리포 컨트랙트입니다. 아래 모든 필드는 호출당 캡처됩니다:
+`usage-log` 확장(프록시/extensions.json을 통해 선택적)은 `~/.claude/usage.jsonl`에 API 응답당 하나의 JSON 라인을 추가합니다. 행 형식은 `MeterRowSchema v:1`입니다 — [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter)의 엄격한 스키마로 유효성 검사된 크로스-리포 컨트랙트입니다. `CACHE_FIX_USAGE_LOG_RETENTION_DAYS`를 양의 정수로 설정하지 않으면 파일은 제한 없이 커집니다. 설정하면 그 일수보다 오래된 행을 프록시 프로세스당 하루에 최대 한 번 삭제합니다. 아래 모든 필드는 호출당 캡처됩니다:
 
 | 필드 | 유형 | 출처 |
 |---|---|---|

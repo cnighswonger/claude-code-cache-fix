@@ -1222,7 +1222,7 @@ token 阈值锚定到观察到的 ~382K-token 触发点并有余量；警告设�
 
 ### `usage-log` 扩展和 `MeterRowSchema v:1` 线格式
 
-`usage-log` 扩展（通过 `proxy/extensions.json` 选择）在 `~/.claude/usage.jsonl` 中为每个 API 响应追加一行 JSON。行形状是 `MeterRowSchema v:1` —— 由 [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter) 的严格模式验证的跨仓库契约。以下每个字段在每次调用中捕获：
+`usage-log` 扩展（通过 `proxy/extensions.json` 选择）在 `~/.claude/usage.jsonl` 中为每个 API 响应追加一行 JSON。行形状是 `MeterRowSchema v:1` —— 由 [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter) 的严格模式验证的跨仓库契约。除非将 `CACHE_FIX_USAGE_LOG_RETENTION_DAYS` 设置为正整数，否则该文件会无限增长；设置后，早于该天数的行会被清理，每个代理进程最多每天一次。以下每个字段在每次调用中捕获：
 
 | 字段 | 类型 | 来源 |
 |---|---|---|
