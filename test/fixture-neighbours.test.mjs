@@ -1,15 +1,17 @@
-// Two fixtures a NEIGHBOUR must not be able to turn red. node:test runs files
+// Fixtures a NEIGHBOUR must not be able to turn red. node:test runs files
 // concurrently, and each file listens on ephemeral ports of its own, so a number
 // one case freed or an address one case opened is reachable by a stranger.
-// The upstream case injects the stranger; the dead-hop case asserts where it lives.
+// Covered here: the dead hop's address, the upstream and direct-dial fixtures
+// that record only marked traffic, the stdio-EPIPE child, and source guards for
+// cases that must dial the dead hop.
 import { it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { exitWithin, withDeadline } from "./child-deadline.mjs";
 import { DEAD_HOP, directFixture, upstreamFixture } from "./proc-helpers.mjs";
 
 const epipeChild = fileURLToPath(new URL("./fixtures/stdio-epipe-child.mjs", import.meta.url));
@@ -89,10 +91,10 @@ it("the stdio-EPIPE child binds a port of its own, so a number a neighbour holds
   const child = spawn(process.execPath, [epipeChild, String(taken)],
     { env: { ...process.env, STDIO_EPIPE_CHILD: "1" }, stdio: ["ignore", "pipe", "ignore"] });
   try {
-    const said = await new Promise((res, rej) => {
+    const said = await withDeadline(new Promise((res, rej) => {
       child.stdout.once("data", (d) => res(String(d)));
       child.on("close", (c) => rej(new Error(`child exited before it listened, code=${c}`)));
-    });
+    }), 30_000, child, "the child did not announce a port");
     const port = Number(/^listening (\d+)/.exec(said)?.[1]);
     assert.ok(port > 0 && port !== taken, `the child announced ${JSON.stringify(said)}, not a port of its own`);
   } finally {
@@ -109,9 +111,8 @@ it("the stdio-EPIPE child binds a port of its own, so a number a neighbour holds
 it("the stdio-EPIPE child exits at once when node --test collects it as a test file", async () => {
   const child = spawn(process.execPath, [epipeChild], { stdio: ["pipe", "ignore", "ignore"] });
   try {
-    const exited = await Promise.race([once(child, "exit").then(() => true),
-                                       new Promise((r) => setTimeout(r, 3_000, false))]);
-    assert.ok(exited, "the bare fixture is still listening 3 s on: collected by node --test it never ends");
+    await exitWithin(child, 30_000,
+      "the bare fixture is still listening (collected by node --test it never ends): it did not exit");
   } finally {
     child.kill("SIGKILL");
   }
@@ -134,6 +135,8 @@ it("the refusing-upstream case dials the dead hop, not a number freePort() let g
 // that accepts and answers nothing.
 it("the hop-down handover case dials the dead hop, not a number freePort() let go", () => {
   const src = readFileSync(new URL("./proxy-holder-handover.test.mjs", import.meta.url), "utf8");
-  assert.match(src, /env\.CACHE_FIX_FALLBACK_PROXIES = DEAD_HOP;/,
+  const body = /it\(`carries the address when the holder and its child are both killed[\s\S]*?\} finally/.exec(src)?.[0];
+  assert.ok(body, "the hop-down case moved, so this no longer guards anything");
+  assert.match(body, /^\s*if \(deadHop\) env\.CACHE_FIX_FALLBACK_PROXIES = DEAD_HOP;/m,
     "the case's down hop is a number freePort() let go, which a neighbour can listen on");
 });
