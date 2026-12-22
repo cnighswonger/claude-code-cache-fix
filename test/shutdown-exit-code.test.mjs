@@ -137,6 +137,8 @@ describe("SIGTERM exit code", () => {
       const exited = exitOf(proc);
       proc.kill("SIGTERM");
       await exited;
+      await stderrEnd(proc);
+      // For the client's `firstLine`: its read can trail the child's exit too.
       await new Promise((r) => setTimeout(r, 300));
       c.destroy();
 
