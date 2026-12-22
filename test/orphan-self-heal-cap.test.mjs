@@ -13,7 +13,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
-import { copyFileSync, mkdtempSync, renameSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -39,16 +39,19 @@ const get = (port) => new Promise((res) => {
   r.on("error", (e) => res(`ERR:${e.code}`));
 });
 
+// Returns what the last poll saw, so a caller need not probe again.
 async function until(ok, ms) {
   const end = Date.now() + ms;
-  while (!(await ok()) && Date.now() < end) await sleep(50);
+  let seen;
+  while (!(seen = await ok()) && Date.now() < end) await sleep(50);
+  return seen;
 }
 
 // Heal is ON: CACHE_FIX_SELF_HEAL is absent from the environment, the default.
-async function startHolder(node = process.execPath) {
+async function startHolder(node = process.execPath, extraEnv = {}) {
   const port = await freePort();
   const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_FORWARD_PROXY: "on",
-                CACHE_FIX_SELF_HEAL_MS: "50" };
+                CACHE_FIX_SELF_HEAL_MS: "50", ...extraEnv };
   for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_SELF_HEAL", "CACHE_FIX_WATCH_DEPLOY_MS"])
     delete env[k];
   const holder = spawn(node, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
@@ -133,16 +136,16 @@ async function holderDiesMidDeploy({ freeze }) {
     if (freeze) h.holder.kill("SIGSTOP");
     assert.ok(listeners(h.port).includes(String(kid)), "the proxy never held the listen");
     process.kill(kid, "SIGTERM");   // what the deploy watcher does
+    // Neither wait is probed again once seen: the drain is bounded, and each
+    // probe spends it.
     if (freeze) {
       // The holder must die AFTER the proxy starts draining under it, and a
       // drain begins by closing the listen.
       const draining = () => !listeners(h.port).includes(String(kid));
-      await until(draining, 4_000);
-      assert.ok(draining(), "the proxy never started its drain, so this measures nothing");
+      assert.ok(await until(draining, 4_000), "the proxy never started its drain, so this measures nothing");
     } else {
       const next = () => h.proxyKids().some((p) => p !== kid);
-      await until(next, 15_000);
-      assert.ok(next(), "the holder never started a successor, so this measures nothing");
+      assert.ok(await until(next, 15_000), "the holder never started a successor, so this measures nothing");
     }
     return { n: await countAfterKill(h), stderr: h.stderr() };
   } finally {
@@ -164,27 +167,47 @@ it("still heals when the holder dies with no successor placed yet", async () => 
 
 // The orphan spawns its own execPath, so a private copy of node, moved away, is
 // a spawn that fails the way fd or process exhaustion does: no throw, a child
-// with no pid and an 'error' event.
+// with no pid and an 'error' event. It leaves nothing to count from outside, so
+// a preload marks each attempt on the orphan's own stderr, ahead of its error.
+const MARK_ATTEMPTS = `const { ChildProcess } = require("node:child_process");
+const spawn = ChildProcess.prototype.spawn;
+ChildProcess.prototype.spawn = function (options) {
+  if (options.args.includes("run-service")) process.stderr.write("respawn-attempt\\n");
+  return spawn.call(this, options);
+};
+`;
+
 it("tries again when the respawn fails to spawn", async () => {
   const dir = mkdtempSync(join(tmpdir(), "heal-spawn-"));
   const node = join(dir, "node");
+  const mark = join(dir, "mark.cjs");
   let h;
   try {
     copyFileSync(process.execPath, node);
-    h = await startHolder(node);
+    writeFileSync(mark, MARK_ATTEMPTS);
+    h = await startHolder(node, {
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS || ""} --require ${JSON.stringify(mark)}`,
+    });
     await serving(h);
     renameSync(node, `${node}.away`);
     h.holder.kill("SIGKILL");
-    const failed = () => /respawn failed: .*ENOENT/.test(h.stderr());
-    await until(() => failed() || h.announcements() > 0, 15_000);
+    // The third attempt proves two more ticks ran after the first failure.
+    const attempts = () => (h.stderr().match(/respawn-attempt/g) || []).length;
+    await until(() => attempts() >= 3 || h.announcements() > 0, 15_000);
     assert.equal(h.announcements(), 0, `announced a successor that was never spawned\nstderr:\n${h.stderr()}`);
-    assert.ok(failed(), `the failed spawn was not reported\nstderr:\n${h.stderr()}`);
+    assert.ok(attempts() >= 3, `a failed spawn was not tried again\nstderr:\n${h.stderr()}`);
+    const failed = h.stderr().match(/respawn failed: .*ENOENT/g) || [];
+    assert.equal(failed.length, 1, `expected the failure reported once over ${attempts()} attempts, ` +
+      `saw ${failed.length}\nstderr:\n${h.stderr().slice(-2000)}`);
 
     renameSync(`${node}.away`, node);
     await until(() => h.announcements() > 0, 15_000);
     assert.equal(h.announcements(), 1, `no respawn once the spawn could succeed\nstderr:\n${h.stderr().slice(-2000)}`);
   } finally {
-    if (h) await sweep(h);
-    rmSync(dir, { recursive: true, force: true });
+    try {
+      if (h) await sweep(h);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });

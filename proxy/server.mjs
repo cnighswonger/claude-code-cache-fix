@@ -1501,6 +1501,7 @@ function exitWithParent() {
   // it, and a KILLED holder produced a whole ladder of successors — measured,
   // 2 "holder died; started a new one" lines from ONE orphan in 20s, and
   // dozens more of the same orphan's children on a box left running for days.
+  let lastSpawnError;
   const healTick = setInterval(() => {
     // Two facts, both free, and no probe: the marker outlives the holder
     // because it is our own environment, while our ppid moves to 1 the instant
@@ -1558,8 +1559,13 @@ function exitWithParent() {
         });
         // EACCES, EAGAIN, EMFILE, ENFILE and ENOENT do not throw: they leave a
         // child with no pid and arrive as 'error'. Nothing started, so the tick
-        // stays armed and tries again.
-        next.on("error", (e) => process.stderr.write(`[cache-fix] holder died and the respawn failed: ${e.message}\n`));
+        // stays armed and tries again. A failure that lasts is written once, not
+        // every tick: nothing caps this log until a proxy boots.
+        next.on("error", (e) => {
+          if (e.message === lastSpawnError) return;
+          lastSpawnError = e.message;
+          process.stderr.write(`[cache-fix] holder died and the respawn failed: ${e.message}\n`);
+        });
         next.unref();
         if (!next.pid) return;
         // ONE SUCCESSOR AT A TIME. Cleared here, not after the wait below: the
