@@ -4,12 +4,48 @@
 import { it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { withDeadline } from "./child-deadline.mjs";
-import { byEnv, orphanTargets, sweepTargets } from "./proc-helpers.mjs";
+import { byEnv, onPort, orphanTargets, ours, sweepTargets } from "./proc-helpers.mjs";
+
+// byEnv() as it runs where there is no /proc, on any host: /proc reads as absent and
+// `ps` is a stub that, like BSD ps, lists a process with no terminal only under `x`.
+// Its one row is a detached proxy of this runner. Nothing is spawned or signalled.
+const withoutProc = (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ccf-ps-"));
+  // The filler takes the listing past execFileSync's 1 MiB default, as a real `x`
+  // listing with every environment in it can.
+  writeFileSync(join(dir, "rows"), `1 ${"-".repeat(2 ** 21)}\n` +
+    `4242 node proxy/server.mjs CACHE_FIX_PROXY_PORT=0 CACHE_FIX_HELD_PORT=5555 CACHE_FIX_TEST_LINEAGE=sweep-${process.pid}\n`);
+  writeFileSync(join(dir, "ps"), `#!/bin/sh\ncase "$1" in *x*) cat '${join(dir, "rows")}';; esac\n`, { mode: 0o755 });
+  const path = process.env.PATH;
+  process.env.PATH = `${dir}:${path}`;
+  const mock = t.mock.method(fs, "readdirSync", () => { throw new Error("no /proc"); });
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+    process.env.PATH = path;
+    rmSync(dir, { recursive: true, force: true });
+  });
+};
+
+it("without /proc, a process with no terminal is still found on its port", (t) => {
+  withoutProc(t);
+  assert.deepEqual(ours(5555), ["4242"]);
+});
+
+// Port 0 asks for any free port, so a proxy told that is on no port a test registered.
+it("port 0 selects nothing", (t) => {
+  withoutProc(t);
+  assert.deepEqual(ours(0), ["4242"], "the stand-in does not carry port 0, so this measures nothing");
+  assert.deepEqual(onPort(0), []);
+  assert.deepEqual(sweepTargets([0]), []);
+});
 
 // A file's after() sweep SIGHUPs whatever sweepTargets() names on the ports it
 // registered, and a number it let go can later be a NEIGHBOUR's: that launcher

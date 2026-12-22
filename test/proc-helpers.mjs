@@ -104,8 +104,11 @@ export function byEnv(want, pids) {
   } catch { /* no /proc: ask ps below */ }
   try {
     // macOS: `ps -wwE` prints the environment after the command. Verified there.
-    const rows = execFileSync("ps", ["-wwEo", "pid=,command="],
-                              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    // `-x`: BSD ps otherwise leaves out every process with no terminal, the detached
+    // standby among them. No maxBuffer limit: the listing carries every environment,
+    // and overrunning the default would read as "nothing found".
+    const rows = execFileSync("ps", ["-wwxEo", "pid=,command="],
+                              { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: Infinity });
     for (const line of rows.split("\n")) {
       const m = /^\s*(\d+)\s+(.*)$/.exec(line);
       if (m && (!pids || pids.includes(m[1])) && want.test(m[2]) && OURS.test(m[2])) out.push(m[1]);
@@ -218,7 +221,11 @@ export const HOP_ENV = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"
 // once, the oldest 788 s, accumulating across files and runs until a later
 // file's readiness assertion times out on the CPU and ports they hold. See
 // ours() for the mechanism and the two markers it reads.
-export const onPort = (port) => [...new Set([...listeners(port), ...ours(port)])];
+//
+// Nothing for port 0: it asks for any free port, and ours(0) would match every
+// proxy running with CACHE_FIX_PROXY_PORT=0, a live one included.
+export const onPort = (port) =>
+  Number(port) > 0 ? [...new Set([...listeners(port), ...ours(port)])] : [];
 
 // WHAT A FILE'S after() SWEEP MAY SIGNAL on the ports it registered: our own child,
 // or anything carrying this runner's lineage tag. freePort() can hand a released
