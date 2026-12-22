@@ -16,12 +16,13 @@
 // listen on. The port it was GIVEN is in its environment and stays there.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import net from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { freePort, listeners, ours } from "./proc-helpers.mjs";
+import { listeners, ours } from "./proc-helpers.mjs";
 
 
 describe("fixture reaping", () => {
@@ -43,7 +44,10 @@ describe("fixture reaping", () => {
     const script = join(dir, "bin", "standin.mjs");
     writeFileSync(script, "setTimeout(() => {}, 20000);\n");
 
-    const port = await freePort();
+    const port = await new Promise((r) => {
+      const s = net.createServer();
+      s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); });
+    });
     const env = { ...process.env, CACHE_FIX_HELD_PORT: String(port) };
     const kid = spawn(process.execPath, [script], { env, stdio: ["ignore", "ignore", "ignore"] });
     try {

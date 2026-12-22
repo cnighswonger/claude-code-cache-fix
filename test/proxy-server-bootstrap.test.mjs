@@ -5,7 +5,6 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { startProxy } from "../proxy/server.mjs";
-import { freePort } from "./proc-helpers.mjs";
 
 let handle;
 let proxyPort;
@@ -160,8 +159,11 @@ describe("proxy server — /api/claude_cli/bootstrap routing", () => {
     const logPath = process.env.CACHE_FIX_BOOTSTRAP_LOG_PATH;
     const sizeBefore = existsSync(logPath) ? readFileSync(logPath, "utf8").split("\n").filter(Boolean).length : 0;
 
-    // Point upstream at a port nothing listens on → ECONNREFUSED.
-    const deadPort = await freePort();
+    // Bind an ephemeral port, close it, point upstream there → ECONNREFUSED.
+    const tmpSrv = http.createServer(() => {});
+    await new Promise((r) => tmpSrv.listen(0, "127.0.0.1", r));
+    const deadPort = tmpSrv.address().port;
+    await new Promise((r) => tmpSrv.close(r));
 
     const prevUpstream = process.env.CACHE_FIX_PROXY_UPSTREAM;
     process.env.CACHE_FIX_PROXY_UPSTREAM = `http://127.0.0.1:${deadPort}`;
