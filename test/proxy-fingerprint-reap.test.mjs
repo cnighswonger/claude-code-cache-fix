@@ -9,7 +9,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import net from "node:net";
 import { fileURLToPath } from "node:url";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { HOP_ENV, freePort, onPort } from "./proc-helpers.mjs";
 
 const LAUNCHER = fileURLToPath(new URL("../bin/claude-via-proxy.mjs", import.meta.url));
@@ -226,7 +226,7 @@ test("a launcher that binds reaps on the way up", { timeout: 150_000 }, async ()
       kids.push(child);
       const c = child;
       c.tail = "";
-      c.stderr.on("data", (d) => { c.tail = (c.tail + d).slice(-2000); });
+      c.stderr?.on("data", (d) => { c.tail = (c.tail + d).slice(-2000); });
       while (!existsSync(record(port)) && !gone(child) && Date.now() < upBy) await tick();
       if (existsSync(record(port)) || !gone(child)) break;
     }
@@ -252,9 +252,20 @@ test("a launcher that binds reaps on the way up", { timeout: 150_000 }, async ()
     // measured, one per run. Holders first, then whatever is left on their ports,
     // the order proxy-held-port's own sweep documents. The stderr pipe is closed
     // because a survivor that inherited it would keep this file from exiting.
-    for (const c of kids) { c.kill("SIGKILL"); c.stderr.destroy(); }
+    for (const c of kids) { c.kill("SIGKILL"); c.stderr?.destroy(); }
+    // A PORT IS NOT OWNERSHIP: a start that gave one up left it to whoever holds
+    // it. Only what this case started carries `dir`: each launcher gets it as
+    // TMPDIR, and its children inherit that.
+    const startedHere = (pid) => {
+      try {
+        return (existsSync("/proc") ? readFileSync(`/proc/${pid}/environ`, "utf8")
+          : execFileSync("ps", ["-wwEo", "command=", "-p", pid], { encoding: "utf8" })).includes(dir);
+      } catch { return false; } // gone, or not ours to read
+    };
     for (const port of ports) {
-      for (const p of onPort(port)) { try { process.kill(Number(p), "SIGKILL"); } catch { /* gone */ } }
+      for (const p of onPort(port).filter(startedHere)) {
+        try { process.kill(Number(p), "SIGKILL"); } catch { /* gone */ }
+      }
     }
     rmSync(dir, { recursive: true, force: true });
   }
@@ -278,9 +289,9 @@ test("a stale record is removed, and anything a live holder may still own is kep
   try {
     const stalePort = await freePort();
     const stale = join(dir, `cache-fix-proxy-${stalePort}.sha256`);
-    // Fixed numbers, below freePort()'s floor so they cannot collide with the
-    // derived one above: none of these four reaches portFree, so only the name
-    // has to be distinct.
+    // Fixed numbers, below any port freePort() returns, so they cannot collide
+    // with the derived one above. None of the 900x names reaches portFree, so
+    // only the name has to be distinct.
     const fresh = join(dir, "cache-fix-proxy-9002.sha256");
     // A holder that merely lives long: nothing republishes, so its mtime is its
     // launch time and a short gate would reap a live proxy's own record.
