@@ -67,7 +67,9 @@ function procListeners(port) {
       });
     } catch { return false; }
   };
-  return readdirSync("/proc").filter((pid) => /^\d+$/.test(pid) && OURS.test(cmdOf(pid)) && holds(pid));
+  // Ascending, as `lsof -t` lists them: a caller reads the first.
+  return readdirSync("/proc").filter((pid) => /^\d+$/.test(pid) && OURS.test(cmdOf(pid)) && holds(pid))
+    .sort((a, b) => a - b);
 }
 
 export function lsofListeners(port) {
@@ -81,7 +83,7 @@ export function lsofListeners(port) {
 
 // EVERY FIXTURE ON A PORT, LISTENING OR NOT.
 //
-// listeners() is `lsof -sTCP:LISTEN`, so it finds a process only while it HOLDS
+// listeners() is a LISTEN probe, so it finds a process only while it HOLDS
 // THE LISTEN. The standby's whole job is to hand the listen on and keep carrying
 // the address, so after a handover it is a live process no sweep can see.
 // Measured, two orphans side by side:

@@ -1,7 +1,7 @@
 // A FIXTURE THAT STOPPED LISTENING IS STILL A FIXTURE.
 //
 // Every held-port/handover case sweeps its ports through listeners(), which is
-// `lsof -sTCP:LISTEN`. That finds a process only while it HOLDS THE LISTEN — and
+// a LISTEN probe. That finds a process only while it HOLDS THE LISTEN — and
 // the standby's whole job is to hand the listen on and keep carrying the
 // address. After a handover it is a live process that no sweep can see.
 //
