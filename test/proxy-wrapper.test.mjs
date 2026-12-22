@@ -23,8 +23,8 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const WRAPPER_PATH = resolve(__dirname, "../bin/claude-via-proxy.mjs");
 const SERVER_PATH = resolve(__dirname, "../proxy/server.mjs");
 
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape.
+// A standby or successor is detached and can outlive a case's own cleanup, so
+// this file also reaps by lineage: proc-helpers.mjs's armLineage()/reapStamped().
 const lineage = armLineage("proxy-wrapper");
 after(async () => { await reapStamped(lineage); });
 

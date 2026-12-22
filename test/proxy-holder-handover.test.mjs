@@ -12,8 +12,8 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from
 import { OURS, armLineage, cmdOf, freePort as takePort, listeners, reapStamped, sweepTargets } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape.
+// A standby or successor is detached and can outlive a case's own cleanup, so
+// this file also reaps by lineage: proc-helpers.mjs's armLineage()/reapStamped().
 const lineage = armLineage("proxy-holder-handover");
 
 // Its own file, and that is the point rather than tidiness. This case samples a

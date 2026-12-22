@@ -1,25 +1,13 @@
-// EVENT #348. An orphaned proxy/server.mjs (self-heal on) kept spawning a NEW
-// `run-service` successor every tick forever, because its guarding
-// `setInterval`'s handle was never assigned — nothing could `clearInterval` it,
-// so the next tick re-entered and spawned again even while the previous
-// successor was still booting or had already died fighting the orphan for the
-// port. Measured on <linux-host>: 17 orphaned `run-service` daemons and 85+ orphaned
-// `bin/gap-relay.mjs` standbys, some 4-11 days old, 0 connections, owner
-// sessions long dead.
+// A proxy whose holder is SIGKILLed starts a replacement holder. It must start
+// one: a tick that keeps firing starts another on every interval, and the
+// surplus holders and their standby relays pile up long after every session has
+// gone. A predecessor still draining under a holder that already placed a
+// successor must start none, because that successor heals for itself. A spawn
+// that failed started nothing, so the next tick must try again.
 //
-// Reproduction shape lifted from `armc.sh` (analyzer 1, ledger #348): spawn one
-// holder with self-heal ON (CACHE_FIX_SELF_HEAL deleted, the default), let its
-// proxy child come up, SIGKILL the holder ONLY, then count how many times the
-// orphaned child announces "holder died; started a new one" in a fixed window
-// after the kill — analyzer 1 measured 2 in 20s from ONE orphan on a plain
-// 1000ms tick. A live successor here does not stay alive long enough to count
-// reliably (it loses the immediate port race against the orphan, which keeps
-// serving until IT decides a successor is up) — the announcement count is the
-// same signal analyzer 1 used and does not depend on that race's outcome.
-//
-// CACHE_FIX_SELF_HEAL_MS forces the tick down to 50ms — the code's own "test
-// seam" comment names this exact knob — so the re-entry window analyzer 1 saw
-// naturally at 16s is certain inside this test's budget instead of hoped for.
+// The signal is the announcement count: an extra successor may not live long
+// enough to be counted as a process. CACHE_FIX_SELF_HEAL_MS shortens the tick
+// so that a tick left running fires many times inside the window.
 import { it } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
@@ -35,10 +23,9 @@ import { HOP_ENV, armLineage, cmdOf, freePort, listeners, reapStamped } from "./
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape. armLineage() also installs
-// the synchronous exit-time SIGKILL backstop `after()` gets elsewhere — here,
-// the case's own `finally` below is async and can be skipped by a crash
+// Successors and standbys are detached, so they are reaped by lineage
+// (proc-helpers.mjs). armLineage() also installs a synchronous exit-time SIGKILL
+// backstop: each case's `finally` below is async and can be skipped by a crash
 // before it runs.
 const lineage = armLineage("orphan-cap");
 
@@ -113,7 +100,6 @@ it("announces a self-heal respawn at most once per orphan", async () => {
     // by env marker regardless of which port they ended up on or whether they
     // are still fighting over the original one.
     try { holder.kill("SIGKILL"); } catch {}
-    if (kid > 1) { try { process.kill(kid, "SIGKILL"); } catch {} }
     await reapStamped(lineage);
   }
 });
@@ -164,7 +150,6 @@ async function holderDiesMidDeploy({ freeze }) {
   } finally {
     held?.destroy();
     try { holder.kill("SIGKILL"); } catch {}
-    if (kid > 1) { try { process.kill(kid, "SIGKILL"); } catch {} }
     await reapStamped(lineage);
   }
 }

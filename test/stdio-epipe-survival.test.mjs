@@ -31,17 +31,16 @@ import { withDeadline } from "./child-deadline.mjs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
-import { armLineage, reapStamped } from "./proc-helpers.mjs";
+import { armLineage, cmdOf, reapStamped, sweepTargets } from "./proc-helpers.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-// EVENT #348. `reap()` below kills the holder's own process GROUP, but
+// REAPED BY LINEAGE TOO. `reap()` below kills the holder's own process GROUP, but
 // openStandby() (bin/claude-via-proxy.mjs) spawns its standby `detached:
 // true` too — Node's detach starts a NEW session, so the standby is never IN
 // that group, and a SIGKILLed holder never runs closeStandby() either. The
 // two `run-service`/`server` cases just past this point are exactly the door
 // that leaves one behind (measured: two `bin/gap-relay.mjs`, ppid 1,
-// STANDBY_PARENT already dead, after a whole-suite run). Same class as
-// proxy-held-port.test.mjs's R3 fix, different file.
+// STANDBY_PARENT already dead, after a whole-suite run).
 const lineage = armLineage("stdio-epipe-survival");
 const reap = (p) => { try { process.kill(-p.pid, "SIGKILL"); } catch {} try { p.kill("SIGKILL"); } catch {} };
 const cleanEnv = () => {
@@ -189,18 +188,20 @@ describe("a dead stdio reader does not kill the port's process", () => {
       holder.stderr.destroy();                    // nothing reads its pipes now
       // Kill the proxy child: the holder logs the restart, which is the write.
       const port = Number(/listening on [\d.]+:(\d+)/.exec(out)[1]);
-      // BOUNDED: `lsof` walks the process table, and this file exists because
-      // of a machine whose process table was in trouble. An unbounded wait here
-      // hangs the whole run instead of failing — the suite's own static guard
-      // caught this one, which is the guard doing exactly its job.
-      const listeners = spawn("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { stdio: ["ignore", "pipe", "ignore"] });
-      let pids = ""; listeners.stdout.on("data", (d) => (pids += d));
-      await withDeadline(new Promise((r) => listeners.on("exit", r)), 10_000, listeners,
-                         "lsof never returned while looking for the proxy child");
-      for (const pid of pids.trim().split("\n").map(Number).filter((n) => n > 1 && n !== holder.pid)) {
-        try { process.kill(pid, "SIGKILL"); } catch {}
-      }
+      // A NEIGHBOUR ON THE SAME NUMBER, on the other loopback address. It is not
+      // the holder's, so what follows must leave it alone.
+      const neighbour = spawn(process.execPath,
+        ["-e", `require("net").createServer().listen(${port}, "::1", () => console.log("up"))`],
+        { stdio: ["ignore", "pipe", "ignore"] });
+      t.after(() => neighbour.kill("SIGKILL"));
+      await withDeadline(new Promise((r) => neighbour.stdout.once("data", r)), 10_000, neighbour,
+                         "the neighbour stand-in never listened");
+      const kid = sweepTargets([port]).find((q) => /server\.mjs/.test(cmdOf(q)));
+      assert.ok(kid, "premise: no proxy child of the holder on its port, so nothing restarts and nothing is written");
+      process.kill(Number(kid), "SIGKILL");
       await settle(1500);
+      assert.equal(neighbour.signalCode, null,
+        `the case sent ${neighbour.signalCode} to a process that only shares the holder's port number`);
       assert.equal(holder.exitCode, null,
         `the holder exited ${holder.exitCode} after its log reader went away. It is ` +
         `the process whose entire job is to put the proxy back, and it died writing ` +
@@ -228,6 +229,5 @@ describe("a dead stdio reader does not kill the port's process", () => {
 // ONE SWEEP FOR THE FILE, by lineage: this file had none before, so a standby
 // `reap()`'s process-group kill cannot reach (detached: true starts a new
 // session) rode past every case's own cleanup. See proc-helpers.mjs's
-// armLineage()/reapStamped() and proxy-held-port.test.mjs's R3 fix, same
-// shape.
+// armLineage()/reapStamped().
 after(async () => { await reapStamped(lineage); });

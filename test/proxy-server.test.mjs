@@ -15,8 +15,8 @@ import { OURS, armLineage, cmdOf, freePort as takePort, orphanTargets, reapStamp
 
 const serverPath = join(dirname(fileURLToPath(import.meta.url)), "..", "proxy", "server.mjs");
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
-// EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
-// proxy-held-port.test.mjs's R3 fix, same shape.
+// A standby or successor is detached and can outlive a case's own cleanup, so
+// this file also reaps by lineage: proc-helpers.mjs's armLineage()/reapStamped().
 const lineage = armLineage("proxy-server");
 
 const usedPorts = [];

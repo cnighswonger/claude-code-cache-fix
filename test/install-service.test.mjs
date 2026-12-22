@@ -9,9 +9,9 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { armLineage, reapStamped } from "./proc-helpers.mjs";
-// EVENT #348. BIN's --proxy-port run below binds a real socket and opens a
-// standby the same way run-service/server do; see proc-helpers.mjs's
-// armLineage()/reapStamped() and proxy-held-port.test.mjs's R3 fix.
+// BIN's --proxy-port run below binds a real socket and opens a detached standby
+// the same way run-service/server do, so it is reaped by lineage: see
+// proc-helpers.mjs's armLineage()/reapStamped().
 const lineage = armLineage("install-service");
 after(async () => { await reapStamped(lineage); });
 

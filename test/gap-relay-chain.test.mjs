@@ -22,9 +22,9 @@ import { dirname, join } from "node:path";
 import { armLineage, freePort, reapStamped } from "./proc-helpers.mjs";
 
 const relayPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "gap-relay.mjs");
-// EVENT #348. Every relay here inherits this via {...process.env, ...}; see
-// proc-helpers.mjs's armLineage()/reapStamped() and proxy-held-port.test.mjs's
-// R3 fix, same shape.
+// A relay a case fails to stop is reaped by lineage: every relay here inherits
+// the marker via {...process.env, ...}; see proc-helpers.mjs's
+// armLineage()/reapStamped().
 const lineage = armLineage("gap-relay-chain");
 after(async () => { await reapStamped(lineage); });
 

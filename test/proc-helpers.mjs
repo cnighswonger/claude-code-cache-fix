@@ -163,9 +163,9 @@ export function armLineage(name) {
   const marker = process.env.CACHE_FIX_TEST_LINEAGE = `${name}-${process.pid}`;
   process.on("exit", () => killStamped(marker));
   // The backstops here run INSIDE this process, so a SIGKILL right behind a
-  // group SIGTERM cancels them (bound_wait does that; a standby relay and a
-  // successor holder outlived it). The watchdog is its own session, sees the
-  // pipe to this process close however it dies, and sweeps then.
+  // group SIGTERM cancels them (a runner that escalates that fast; a standby
+  // relay and a successor holder outlived it). The watchdog is its own session,
+  // sees the pipe to this process close however it dies, and sweeps then.
   const dog = spawn(process.execPath,
     [fileURLToPath(new URL("./fixtures/lineage-watchdog.mjs", import.meta.url)), marker],
     { detached: true, stdio: ["pipe", "ignore", "ignore"] });

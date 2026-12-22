@@ -73,8 +73,8 @@ async function freePort() {
   return p;
 }
 
-// EVENT #348. usedPorts only ever catches a port a case HANDED OUT — the
-// "asked for an ephemeral one" case below gets its port back from the kernel
+// A PORT SWEEP ALONE MISSES PROCESSES. usedPorts only ever catches a port a case
+// HANDED OUT: the "asked for an ephemeral one" case below gets its port back from the kernel
 // via CACHE_FIX_PROXY_PORT=0 and never registers it, so sweepTargets() at the bottom
 // of this file was never even asked about it, and a survivor there (measured:
 // one `bin/gap-relay.mjs` standby, ppid 1, 10s after the runner exited) went
@@ -852,6 +852,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         assert.ok(!alive(),
           `the proxy (pid ${kid}) outlived its holder and was reparented — it holds an ` +
           `ephemeral port nothing will reclaim`);
+        kid = 0;   // seen gone: the number is free to be reused, so nothing below may signal it
       } finally {
         try { holder.kill("SIGKILL"); } catch {}
         if (kid > 1) { try { process.kill(kid, "SIGKILL"); } catch {} }
@@ -2389,7 +2390,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 });
 });
 
-// EVENT #348, the gap-relay half (analyzer 2). This case never calls this
+// A STANDBY ON A PORT NOBODY REGISTERED. This case never calls this
 // file's freePort() — CACHE_FIX_PROXY_PORT="0" hands the address back from the
 // kernel, exactly like "hands the BOUND port downstream" above, and a case
 // that never registers its port is invisible to the file-level after() sweep
@@ -2444,7 +2445,7 @@ after(async () => {
     await new Promise((r) => setTimeout(r, 700));
   }
 
-  // A SECOND SWEEP, BY LINEAGE RATHER THAN BY PORT. EVENT #348: the "asked for
+  // A SECOND SWEEP, BY LINEAGE RATHER THAN BY PORT: the "asked for
   // an ephemeral one" case gets its bound port back from the kernel and never
   // registers it in usedPorts, so the loop above never asks sweepTargets() about it
   // and a standby it left behind (measured: one, ppid 1, 10s after this file's

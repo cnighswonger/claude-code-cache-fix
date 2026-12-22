@@ -126,11 +126,10 @@ test("a test that SIGKILLs a holder reaps the successor, holder first", () => {
     "that a live holder immediately replaces");
 });
 
-// EVENT #348, ROUND 4. The fix for one file (test/stdio-epipe-survival.test.mjs,
-// ledger #348 round 3) shipped with no check that keeps it — the whole class
-// (a detached standby that outlives a SIGKILLed holder) can come back the same
-// way it arrived: a new file spawns the launcher or relay and nobody notices it
-// never called armLineage()/reapStamped() (proc-helpers.mjs).
+// A FIX IN ONE FILE DOES NOT KEEP THE NEXT FILE HONEST. A detached standby
+// outlives a SIGKILLed holder, and the leak comes back the same way it arrived:
+// a new file spawns the launcher or relay and nobody notices it never called
+// armLineage()/reapStamped() (proc-helpers.mjs).
 //
 // Static, for the same reason the reaper guard above is: the sweep is cleanup
 // code, so nothing fails when a file skips it. FILE-WIDE rather than one named
@@ -145,12 +144,11 @@ test("a test that SIGKILLs a holder reaps the successor, holder first", () => {
 // ANY SPELLING OF THE SWEEP COUNTS -- what is required is that the file reaps
 // what it spawned, not that it reaches for one helper. Exactly two spellings,
 // stated in REAP_SPELLINGS below and nowhere else, because the failure message
-// is the only description of this predicate anyone reads. Measured 2026-09-08
-// on the integrated build: proxy-holder-stop-in-flight.test.mjs was named here
-// while genuinely reaping (its exit hook removed, one gap-relay.mjs survived at
-// +20s; intact, none did), and the helpers it was told to call are on this
-// branch only, so the file could not have called them. A guard that reds a file
-// which does the thing is a guard people route around.
+// is the only description of this predicate anyone reads. A file that reaps with
+// its own exit hook and never calls the helpers is a file that reaps (measured:
+// with the hook removed one gap-relay.mjs survived at +20s; intact, none did),
+// and a guard that reds a file which does the thing is a guard people route
+// around.
 //
 // KNOWN LIMIT, recorded rather than closed: this tests CO-OCCURRENCE, not
 // containment -- the kill may sit anywhere in the file rather than inside the
@@ -1067,9 +1065,10 @@ test("the launcher parses a child-ready line from any address family", () => {
 });
 
 test("no test file asks lsof who holds a port", () => {
-  // ASSEMBLED, so the needle never appears whole in THIS file. Spelled out, the
-  // detector matched its own source and reported the guard as the violation.
-  const NEEDLE = 'execFileSync("' + 'lsof"';
+  // EVERY SPELLING of the call, synchronous or not: pids read off a spawned
+  // lsof's stdout reach process.kill() as unfiltered as execFileSync's do. A
+  // regex, so its own source is not a match for it.
+  const NEEDLE = /\b(?:spawn|exec|execFile)(?:Sync|Async)?\s*\(\s*["'`]lsof\b/g;
   // The ONE legitimate call lives in proc-helpers.mjs, which is not a .test.mjs
   // — so any hit here is a cleanup that went around listeners() and its OURS
   // filter. Four files did exactly that once, and two of them then walked UP to
@@ -1079,12 +1078,12 @@ test("no test file asks lsof who holds a port", () => {
   // There are no copies now: one definition cannot drift from itself, so the
   // only thing left to police is a NEW inline call.
   const helper = stripComments(readFileSync(join(testDir, "proc-helpers.mjs"), "utf8"));
-  assert.ok(helper.includes(NEEDLE) && helper.split(NEEDLE).length - 1 === 1,
+  assert.equal(helper.match(NEEDLE)?.length, 1,
     "proc-helpers.mjs no longer holds the single lsof call — either it moved, in " +
     "which case this guard now polices nothing, or the detector broke");
 
   const bad = readdirSync(testDir).filter((f) => f.endsWith(".test.mjs"))
-    .filter((f) => stripComments(readFileSync(join(testDir, f), "utf8")).includes(NEEDLE));
+    .filter((f) => stripComments(readFileSync(join(testDir, f), "utf8")).match(NEEDLE));
   assert.deepEqual(bad, [],
     `these files ask lsof directly instead of going through listeners(), so nothing ` +
     `filters the pid before it reaches process.kill():\n  ${bad.join("\n  ")}`);

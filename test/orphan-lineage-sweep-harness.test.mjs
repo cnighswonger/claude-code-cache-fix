@@ -1,5 +1,5 @@
-// EVENT #348, harness for the "leaves a standby for the file-level sweep to
-// find" case in proxy-held-port.test.mjs. That case only runs its body under
+// Harness for the "leaves a standby for the file-level sweep to find" case in
+// proxy-held-port.test.mjs. That case only runs its body under
 // LEAK_PROBE_FILE — nothing else in the tree sets it, so this is what does:
 // run the file scoped to that one case, wait for the whole process (its
 // after() included) to exit, then check every pid it recorded is gone.
@@ -74,9 +74,9 @@ it("reaps the standby the lineage sweep in proxy-held-port.test.mjs is meant to 
 // shutdown-exit-code.test.mjs:32 and proxy-integration.test.mjs:75 both spawn
 // `process.execPath` with the RELATIVE script path "proxy/server.mjs" — so
 // the child's argv never has a `/` before `proxy/`. Measured argv, node
-// v24.11.1 on <linux-host>: OURS required a leading `/`, so byEnv() (which
-// every one of stamped()/ours()/armLineage()'s exit backstop routes through)
-// never saw these proxies at all.
+// v24.11.1: OURS required a leading `/`, so byEnv() (which every one of
+// stamped()/ours()/armLineage()'s exit backstop routes through) never saw these
+// proxies at all.
 it("OURS matches our own script spawned by a relative path, not a same-named test file", () => {
   assert.equal(OURS.test("/usr/bin/node proxy/server.mjs"), true,
     "OURS must match the exact argv shutdown-exit-code.test.mjs and proxy-integration.test.mjs spawn with, " +
@@ -162,7 +162,7 @@ it("armLineage()'s exit backstop reaps a lineage its own process leaves behind o
   () => driverSurvivesSignal("SIGHUP", { alone: true }));
 
 // SIGKILL runs nothing in the dying process, so no in-process backstop can reap
-// the lineage — bound_wait's SIGKILL right behind its group SIGTERM cancels
+// the lineage: a runner that sends SIGKILL right behind a group SIGTERM cancels
 // them the same way (a standby relay and a successor holder outlived it). Only
 // the watchdog, a separate session that sees the pipe close, can.
 it("armLineage() reaps a lineage whose process is SIGKILLed",
