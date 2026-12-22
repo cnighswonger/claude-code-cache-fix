@@ -240,8 +240,8 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
       for (const o of owners) {
         const pid = Number(o);
         if (!Number.isInteger(pid) || pid <= 1) continue;
-        // ONLY an orphan. freePort() hands the same number out again once the
-        // OS recycles it, so "whoever listens on my port" can be a NEIGHBOUR's
+        // ONLY an orphan. freePort() can hand a neighbouring file the same
+        // number, so "whoever listens on my port" can be a NEIGHBOUR's
         // live launcher — measured: reaping by port alone killed the holder in
         // "gives the port up when the proxy never starts" mid-run, and it went
         // red having spawned 4 of the 5 proxies it counts. A leaked successor is
@@ -264,9 +264,8 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
 // one refusal is fatal for good, keeps reaching it.
 // A NEIGHBOUR ON OUR PORT IS NOT OURS TO SIGNAL.
 //
-// freePort() BINDS 0, READS THE NUMBER, THEN CLOSES, so the port is unowned from
-// that moment and the OS hands it out again — measured, two processes each
-// taking 3000 ephemeral ports collided on 855 of ~2400 distinct ones. node:test
+// freePort() BINDS A NUMBER AND CLOSES IT, so the port is unowned from that
+// moment and another process can draw or bind it. node:test
 // runs FILES concurrently in their own processes, so the thing that took our
 // number can be another RUNNER, and several of them listen in-process. Every
 // caller of listeners() in this file turns its result into

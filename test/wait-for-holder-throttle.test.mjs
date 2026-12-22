@@ -10,9 +10,11 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import http from "node:http";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
-import { freePort, waitForHolder } from "./proc-helpers.mjs";
+import { freePort, listeners, waitForHolder } from "./proc-helpers.mjs";
 
 describe("waitForHolder throttles its poll", () => {
   it("does not spin: attempts stay bounded over the ceiling, and it still returns the last ERR", async () => {
@@ -64,15 +66,29 @@ describe("waitForHolder throttles its poll", () => {
 
 describe("waitForHolder with the launcher it spawned", () => {
   it("does not take a stranger's 200 for the child's own", async () => {
-    const stranger = http.createServer((q, s) => s.end("ok"));
-    await new Promise((r) => stranger.listen(0, "127.0.0.1", r));
-    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: "ignore" });
+    // Another of OURS by its path, so only the pid can tell it from the child.
+    const dir = mkdtempSync(join(tmpdir(), "ccf-stranger-"));
+    mkdirSync(join(dir, "proxy"));
+    const script = join(dir, "proxy", "server.mjs");
+    writeFileSync(script,
+      `import net from "node:net";\n` +
+      `const s = net.createServer().listen(0, "127.0.0.1", () => console.log(s.address().port));\n`);
+    const stranger = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "ignore"] });
     try {
-      const body = await waitForHolder(stranger.address().port, { child, ceilingMs: 300 });
-      assert.notEqual(body, "ok", "a 200 from a process that is not the child counted as the child being up");
+      const port = await new Promise((res, rej) => {
+        stranger.stdout.once("data", (d) => res(Number(d)));
+        stranger.once("exit", (code, sig) => rej(new Error(`the stranger exited ${code ?? sig} before it was up`)));
+      });
+      assert.ok(listeners(port).includes(String(stranger.pid)), "premise: listeners() must count the stranger");
+      // A live child that is not on the port. The 200 is stubbed: the question
+      // is whose it is.
+      const child = { pid: process.pid, exitCode: null, signalCode: null };
+      const body = await waitForHolder(port, { child, ceilingMs: 0, probe: async () => "ok" });
+      assert.match(body, /^ERR:200, but the child was not seen on the port/,
+        "a stranger's 200 counted as the child's, or the wait did not say what it saw");
     } finally {
-      child.kill("SIGKILL");
-      stranger.close();
+      stranger.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

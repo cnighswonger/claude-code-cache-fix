@@ -168,7 +168,7 @@ export async function waitForHolder(port, { child, ceilingMs = child ? 60_000 : 
   const look = async () => {
     const body = await probe(port);
     return body === "ok" && child && !listeners(port).includes(String(child.pid))
-      ? "ERR:answered by another process" : body;
+      ? "ERR:200, but the child was not seen on the port" : body;
   };
   const up = Date.now() + ceilingMs;
   let body = await look();

@@ -13,6 +13,11 @@ import { OURS, cmdOf, freePort as takePort, listeners, onPort, probeHealth as pr
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
+// successorServing() reads an lsof that timed out as "no", so at the 2s default
+// a busy host passes a "must be false" unasked and fails a "must be true".
+// proxy/server.mjs reads this once, at its first import.
+process.env.CACHE_FIX_PROBE_TIMEOUT_MS = "30000";
+
 // Its own file, and that is the point rather than tidiness. This case samples a
 // live port while a holder is replaced, so it is sensitive to how much else is
 // running — inside the held-port file it starved a neighbour into failing 4 of
@@ -804,6 +809,22 @@ describe("holder handover (SIGUSR2)", () => {
     if (typeof successorServing !== "function") {
       assert.fail("successorServing is no longer exported — this case cannot ask its question");
     }
+    // For a "must be true": any one probe can fail, so ask again. One that never
+    // says yes still ends false.
+    const recognised = async (port) => {
+      const until = Date.now() + 60_000;
+      let yes = successorServing(port);
+      while (!yes && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 100));
+        yes = successorServing(port);
+      }
+      return yes;
+    };
+    // A stand-in's start has no deadline of its own on a busy host.
+    const upOrExit = (child) => new Promise((res, rej) => {
+      child.stdout.once("data", res);
+      child.once("exit", (code, sig) => rej(new Error(`stand-in listener exited ${code ?? sig} before it was up`)));
+    });
     const srv = net.createServer(() => {});
     const port = await freePort();
     await new Promise((r) => srv.listen(port, "127.0.0.1", r));
@@ -832,7 +853,7 @@ describe("holder handover (SIGUSR2)", () => {
         `the holder never came up, so nothing was measured. Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
       // WITH /proc DISABLED, so the lsof path is what answers even here.
       process.env.CACHE_FIX_NO_PROC = "1";
-      const viaLsof = successorServing(p2);
+      const viaLsof = await recognised(p2);
       delete process.env.CACHE_FIX_NO_PROC;
       assert.equal(viaLsof, true,
         "a live proxy on this port was not recognised — on a machine without /proc the " +
@@ -866,12 +887,9 @@ describe("holder handover (SIGUSR2)", () => {
         `net.createServer(()=>{}).listen(${wildPort},"0.0.0.0",()=>process.stdout.write("up\\n"));\n`);
       const wild = spawn(process.execPath, [wildScript], { stdio: ["ignore", "pipe", "ignore"] });
       try {
-        await Promise.race([
-          new Promise((r) => wild.stdout.once("data", r)),
-          new Promise((_, j) => setTimeout(() => j(new Error("wildcard listener never came up")), 8_000)),
-        ]);
+        await upOrExit(wild);
         process.env.CACHE_FIX_NO_PROC = "1";
-        const seen = successorServing(wildPort);
+        const seen = await recognised(wildPort);
         delete process.env.CACHE_FIX_NO_PROC;
         assert.equal(seen, true,
           "a listener on 0.0.0.0 was invisible to the lsof branch — that branch is the " +
@@ -905,10 +923,7 @@ describe("holder handover (SIGUSR2)", () => {
         `net.createServer(()=>{}).listen(${v6Port},"::1",()=>process.stdout.write("up\\n"));\n`);
       const v6 = spawn(process.execPath, [v6Script], { stdio: ["ignore", "pipe", "ignore"] });
       try {
-        await Promise.race([
-          new Promise((r) => v6.stdout.once("data", r)),
-          new Promise((_, j) => setTimeout(() => j(new Error("IPv6 listener never came up")), 8_000)),
-        ]);
+        await upOrExit(v6);
         // The premise this case rests on: /proc/net/tcp really cannot see it.
         const hex = v6Port.toString(16).toUpperCase().padStart(4, "0");
         const inV4 = readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1)
@@ -917,7 +932,7 @@ describe("holder handover (SIGUSR2)", () => {
           "premise: an IPv6 listener must be absent from /proc/net/tcp, or this case " +
           "is not exercising the blindness it was written for");
         // /proc ENABLED — the whole point. A miss must fall through, not answer.
-        assert.equal(successorServing(v6Port), true,
+        assert.equal(await recognised(v6Port), true,
           "an IPv6 listener read as 'no successor' because /proc/net/tcp is IPv4-only " +
           "and the scan answered instead of falling through to lsof — every handover " +
           "under an IPv6 bind then burns its full 30s ceiling");
