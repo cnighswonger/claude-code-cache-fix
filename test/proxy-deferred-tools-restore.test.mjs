@@ -641,14 +641,16 @@ test("onRequest: under message-threads the shrunk block is left as sent, and the
     const run = async (deferredText, headers) => {
       const ctx = { body: fullBody({ deferredText }), headers, meta: {} };
       await captureStderr(() => ext.onRequest(ctx));
-      return ctx.body.messages;
+      return ctx;
     };
-    await run(baseline, threadsHeaders);
+    const { key } = (await run(baseline, threadsHeaders)).meta.deferredToolsRestoreStats;
+    const left = await run(makeShrunkBlock(), threadsHeaders);
     assert.equal(
-      JSON.stringify(await run(makeShrunkBlock(), threadsHeaders)),
+      JSON.stringify(left.body.messages),
       JSON.stringify(fullBody({ deferredText: makeShrunkBlock() }).messages),
     );
-    assert.equal((await run(makeShrunkBlock(), {}))[0].content[0].text, baseline);
+    assert.deepEqual(left.meta.deferredToolsRestoreStats, { action: "skipped", reason: "message-threads", key });
+    assert.equal((await run(makeShrunkBlock(), {})).body.messages[0].content[0].text, baseline);
   } finally {
     process.env.HOME = realHome;
     await rm(dir, { recursive: true, force: true });

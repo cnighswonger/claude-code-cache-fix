@@ -55,6 +55,10 @@
 //                                           Matches the precedent of being
 //                                           permissive about the on-path.
 //
+// Outside v2, a `message-threads-` client whose thinking.display is "omitted" or
+// "updates" keeps its empty thinking blocks, because the server already holds
+// them and dropping one breaks its prefix.
+//
 // v1 default-on rationale: 7-day prod dogfood across 37 sessions (2026-05-29
 // → 2026-06-05) on `=on`: zero `cannot be modified` 400s, cache hit-rate
 // aggregate 94.66% vs 92.44% baseline (no prefix degradation), sanitize fired
@@ -288,7 +292,8 @@ export default {
     const body = ctx.body;
     if (!body || !Array.isArray(body.messages)) return;
 
-    // Under message-threads with hidden thinking, an empty signed block is the reply as the server holds it.
+    // Under message-threads with hidden thinking, an empty block is the reply as the server holds it.
+    // The signature is not checked: every empty block measured was signed.
     if (
       mode !== "v2" &&
       ctx.headers?.["anthropic-beta"]?.includes("message-threads-") &&
