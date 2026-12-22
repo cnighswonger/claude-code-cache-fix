@@ -124,7 +124,8 @@ CACHE_FIX_FORWARD_PROXY=on node "$(npm root -g)/claude-code-cache-fix/proxy/serv
 #   export NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-ca/ca.pem
 
 # Launch Claude Code through it (leave ANTHROPIC_BASE_URL UNSET)
-HTTPS_PROXY=http://127.0.0.1:9801 \
+np=${NO_PROXY:-$no_proxy}; np="127.0.0.1,localhost,::1${np:+,$np}"
+HTTPS_PROXY=http://127.0.0.1:9801 NO_PROXY=$np no_proxy=$np \
 NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-ca/ca.pem \
   claude
 ```
@@ -201,18 +202,19 @@ If a corporate proxy inspects TLS, the hosts we blind-tunnel (everything except
 `api.anthropic.com`) come back re-signed by its root. Claude Code adds
 `NODE_EXTRA_CA_CERTS` to its built-in and system roots, so a corporate root that
 is in neither must go in the same file as our CA. Build one file holding both
-(temp file + `mv`, so nothing reads it half-written) and use it in place of
-`ca.pem` in a), b) or c):
+(temp file + `mv`, so nothing reads it half-written; `awk 1`, not `cat`, ends
+every input with a newline, so no certificate is torn) and use it in place of
+`ca.pem` in a), b) or c). The last command below exports it in the current shell
+only; to use it with a recipe, set the path in that recipe:
 
 ```bash
-# awk 1, not cat: it ends every input with a newline, so no certificate is torn
 awk 1 ~/.claude/cache-fix-ca/ca.pem /path/to/corporate-root.pem > ~/.claude/cache-fix-client-ca.pem.tmp &&
-  mv ~/.claude/cache-fix-client-ca.pem.tmp ~/.claude/cache-fix-client-ca.pem
-export NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-client-ca.pem   # or set it in the recipe you chose
+  mv ~/.claude/cache-fix-client-ca.pem.tmp ~/.claude/cache-fix-client-ca.pem &&
+  export NODE_EXTRA_CA_CERTS=~/.claude/cache-fix-client-ca.pem
 ```
 
-A mistyped input path makes `awk` exit non-zero, so the `&&` stops before the
-`mv` and a bundle already there is left as it was.
+A mistyped input path makes `awk` exit non-zero, so the `&&` chain stops there:
+nothing is exported and a bundle already there is left as it was.
 
 Rebuild this file whenever cache-fix regenerates its CA (the proxy does so when
 its CA directory is wiped): a copy holding the old CA makes the client distrust
@@ -446,7 +448,8 @@ export HTTPS_PROXY=http://127.0.0.1:9801 NODE_EXTRA_CA_CERTS="$HOME/.claude/cach
 exec "$@"
 ```
 
-and named in the `env` block of `settings.json`, by absolute path:
+and named in the `env` block of `settings.json`, by absolute path (Claude Code
+2.1.208 or newer):
 `{ "env": { "CLAUDE_CODE_PROCESS_WRAPPER": "/absolute/path/to/cache-fix-claude" } }`.
 That is the reliable place: an `export` in an rc file reaches the sessions
 Claude Code starts itself only when its background process was started from a
@@ -507,7 +510,9 @@ docker run -d --name cache-fix-proxy --restart=always -p 9801:9801 \
 
 # The CA is now at ./cache-fix-ca/ca.pem on the host. Point the client at the
 # proxy (leave ANTHROPIC_BASE_URL unset so Remote Control stays enabled):
-HTTPS_PROXY=http://127.0.0.1:9801 NODE_EXTRA_CA_CERTS=$PWD/cache-fix-ca/ca.pem claude
+np=${NO_PROXY:-$no_proxy}; np="127.0.0.1,localhost,::1${np:+,$np}"
+HTTPS_PROXY=http://127.0.0.1:9801 NO_PROXY=$np no_proxy=$np \
+NODE_EXTRA_CA_CERTS=$PWD/cache-fix-ca/ca.pem claude
 ```
 
 If you don't need the CA to persist on the host, drop the volume and let it live in the container's writable layer: `-e CACHE_FIX_CA_DIR=/tmp/cache-fix-ca` (then `docker cp cache-fix-proxy:/tmp/cache-fix-ca/ca.pem ./ca.pem` to fetch it). Check it worked: `curl -s localhost:9801/health` must report `"forward_proxy":true`; a `false` there means the proxy fell back to reverse-proxy (e.g. an unwritable CA dir).
