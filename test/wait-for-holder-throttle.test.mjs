@@ -26,7 +26,7 @@ describe("waitForHolder throttles its poll", () => {
       `spinning unthrottled or not polling at all`);
   });
 
-  it("defaults ceilingMs to 25s, and to 60s for a child that is still alive — neither side", async () => {
+  it("defaults ceilingMs to 25s, and to 60s for a child that is still alive, neither side", async () => {
     // Mock Date.now() with a fixed step sequence: 0 at "up" computation, then
     // a boundary value at the first loop check — the loop's `Date.now() < up`
     // is strict, so pinning BOTH sides needs two runs: a first check reading

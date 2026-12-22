@@ -17,7 +17,7 @@ import net from "node:net";
 import { finished } from "node:stream/promises";
 
 // NEVER SIGNAL A PID WE KNOW ONLY BY PORT. freePort() binds a number and CLOSES
-// it, so a NEIGHBOURING TEST FILE can draw the same one — node:test runs files
+// it, so a NEIGHBOURING TEST FILE can draw the same one: node:test runs files
 // concurrently and several of them listen in-process. Every caller signals
 // or counts what listeners() returns, so an unfiltered answer kills another
 // runner: measured, and it is CI run 32087202771.
