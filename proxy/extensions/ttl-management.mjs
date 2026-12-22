@@ -30,7 +30,8 @@ function injectTtl(block, ttlParam, overwrite) {
 }
 
 // A thread's continue request drops the SDK prefix from its system, so a subagent's class is remembered by agent id,
-// else derived workflow id, else session id. shortcut: capped at 1000 ids in insertion order; an evicted id's continue reads "main".
+// else derived workflow id, else session id. A derived id needs its marker in the system prompt, so a real continue of such a leg has none.
+// shortcut: capped at 1000 ids, the least recently remembered or re-read evicted first; an evicted id's continue reads "main".
 // A main thread shares its session id with side calls, so only a thread uses it, and a create with no SDK prefix forgets it.
 const SUBAGENT_IDS = new Set();
 const MAX_SUBAGENT_IDS = 1000;
@@ -47,6 +48,7 @@ export default {
     if (!body.system) return;
 
     let requestType = detectRequestType(body.system);
+    const sdkPrefix = requestType === "subagent";
     const agentId = ctx.headers?.["x-claude-code-agent-id"];
     const hasAgent = agentId || ctx.meta?._workflowAgentId;
     const id = agentId || ctx.meta?._workflowAgentId?.id || (body.thread && resolveSessionId(ctx.headers));
@@ -56,7 +58,8 @@ export default {
     if (hasAgent && ctx.meta?._ttlExplicit1h === false) requestType = "subagent";
     // With no agent, an explicit 1h is an SDK client's main session: only its thread create carries the SDK prefix.
     if (!hasAgent && ctx.meta?._ttlExplicit1h) requestType = "main";
-    if (id && requestType === "subagent") {
+    // Only an SDK-prefix request starts the memory: a light agent is classed on each request. delete() moves a known id to the newest.
+    if (id && requestType === "subagent" && (SUBAGENT_IDS.delete(id) || sdkPrefix)) {
       SUBAGENT_IDS.add(id);
       if (SUBAGENT_IDS.size > MAX_SUBAGENT_IDS) SUBAGENT_IDS.delete(SUBAGENT_IDS.values().next().value);
     }

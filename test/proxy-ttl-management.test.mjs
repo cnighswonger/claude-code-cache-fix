@@ -342,7 +342,7 @@ test("ttl-management: a subagent's continue request (no SDK prefix, same agent i
   });
 });
 
-test("ttl-management: a header-less workflow leg's continue keeps the class its create got under the derived id", async () => {
+test("ttl-management: a derived workflow id, set on both requests by hand, keys the remembered class", async () => {
   await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
     for (const make of [fullCtx, continueCtx]) {
       const ctx = make(undefined);
@@ -377,6 +377,21 @@ test("ttl-management: the remembered subagent ids are bounded, oldest evicted fi
   });
 });
 
+test("ttl-management: an id refreshed by a prefix request or a continue is not the first evicted", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    for (const id of ["by-prefix", "by-continue"]) await mod.onRequest(fullCtx(id));
+    for (let i = 0; i < 998; i++) await mod.onRequest(fullCtx(`before-${i}`));
+    await mod.onRequest(fullCtx("by-prefix"));
+    await mod.onRequest(continueCtx("by-continue"));
+    for (let i = 0; i < 998; i++) await mod.onRequest(fullCtx(`after-${i}`));
+    for (const id of ["by-prefix", "by-continue"]) {
+      const ctx = continueCtx(id);
+      await mod.onRequest(ctx);
+      assert.deepEqual(ttlsInOrder(ctx.body), ["5m", "5m"], id);
+    }
+  });
+});
+
 // --- Claude Code sends an explicit ttl "1h" per its TTL settings, not per request kind; a request with an
 // agent-id header and no explicit 1h is a light subagent whatever its system says ---
 
@@ -400,6 +415,16 @@ test("ttl-management: a workflow leg (no header, synthesized _workflowAgentId) w
     ctx.meta._workflowAgentId = { id: "wf-leg", parentId: null, source: "cache_fix_derived" };
     await mod.onRequest(ctx);
     assert.equal(ctx.body.system[0].cache_control.ttl, "5m");
+  });
+});
+
+test("ttl-management: a light agent is classed per request; its next explicit-1h request keeps the main ttl", async () => {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    for (const [explicit1h, want] of [[false, "5m"], [true, "1h"]]) {
+      const ctx = idCtx("light-3", explicit1h);
+      await mod.onRequest(ctx);
+      assert.deepEqual(ttlsInOrder(ctx.body), [want, want], `explicit1h=${explicit1h}`);
+    }
   });
 });
 
@@ -441,7 +466,7 @@ async function assertSessionTtls(steps) {
 
 test("ttl-management: an interactive session (explicit 1h) stays 1h after a prefix request with no agent id", async () => {
   await assertSessionTtls([
-    ["side call", sessionCtx(fullCtx), "5m"],
+    ["side call", sessionCtx(fullCtx, "create"), "5m"],
     ["main", sessionCtx(continueCtx, "continue", true), "1h"],
   ]);
 });
