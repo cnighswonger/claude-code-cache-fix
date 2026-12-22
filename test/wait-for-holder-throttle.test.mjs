@@ -85,7 +85,7 @@ describe("waitForHolder with the launcher it spawned", () => {
     child.stderr.on("data", (d) => { err += d; });
     let probes = 0;
     // Only a helper that misses the exit ever reaches this ceiling.
-    const wait = waitForHolder(0, { child, ceilingMs: 1_000, probe: async () => { probes++; return "ok"; } });
+    const wait = waitForHolder(0, { child, ceilingMs: 1_000, probe: async () => (++probes > 1 ? "ok" : "ERR:refused") });
     setImmediate(() => child.stderr.end("cannot bind"));
     assert.match(await wait, /^ERR:child exited.*\b3\b/);
     assert.equal(probes, 1, "the wait polled on after the child's exit");
