@@ -98,7 +98,7 @@ const fromPort = (src, expr, at) =>
     return last !== undefined && fromPort(src, last[1], last.index);
   });
 
-it("no test file takes signal targets straight from onPort or listeners(), only through sweepTargets", () => {
+it("no test file takes signal targets straight from onPort, ours() or listeners(), only through sweepTargets", () => {
   // The walk has to know every lookup that selects by port number alone.
   for (const lookup of ["listeners", "onPort", "ours"]) {
     const loop = `for (const p of ${lookup}(port)) `;

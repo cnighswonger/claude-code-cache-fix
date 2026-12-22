@@ -532,14 +532,17 @@ async function withFakeProxy(serverSrc, fn, { watchMs, selfHeal = "" } = {}) {
     // ever listened on, and `lsof -sTCP:LISTEN` cannot see it. It becomes
     // visible when it arms, which takes its poll plus its silence window —
     // measured, a single immediate pass left 14 of them alive across one run.
-    for (let i = 0; i < 6; i++) {
-      const held = sweepTargets([port], caseId);
-      if (i && !held.length) break;
-      for (const q of held) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
-      await new Promise((r) => setTimeout(r, 600));
+    try {
+      for (let i = 0; i < 6; i++) {
+        const held = sweepTargets([port], caseId);
+        if (i && !held.length) break;
+        for (const q of held) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
+        await new Promise((r) => setTimeout(r, 600));
+      }
+    } finally {
+      await rm(failDir, { force: true, recursive: true });
+      await rm(copy, { force: true });
     }
-    await rm(failDir, { force: true, recursive: true });
-    await rm(copy, { force: true });
   }
 }
 
@@ -949,10 +952,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // and every run-service since unable to take it back — the port looked
         // healthy the entire time.
         const ancestry = () => {
-          let pid = 0;
-          try {
-            pid = Number(listeners(port)[0]);
-          } catch { return false; }
+          let pid = Number(listeners(port)[0]);
           for (let hop = 0; Number.isInteger(pid) && pid > 1 && hop < 4; hop++) {
             let line = "";
             try { line = execFileSync("ps", ["-o", "command=", "-p", String(pid)], { encoding: "utf8" }); }
@@ -2437,20 +2437,22 @@ it("leaves a standby for the file-level sweep to find, on a port it never regist
 // instead would reach into a neighbouring file's live fixture, since node runs
 // test files concurrently in their own processes.
 after(async () => {
-  for (let i = 0; i < 6; i++) {
-    let any = false;
-    for (const q of sweepTargets(usedPorts)) {
-      try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+  try {
+    for (let i = 0; i < 6; i++) {
+      let any = false;
+      for (const q of sweepTargets(usedPorts)) {
+        try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+      }
+      if (!any && i) break;
+      await new Promise((r) => setTimeout(r, 700));
     }
-    if (!any && i) break;
-    await new Promise((r) => setTimeout(r, 700));
+  } finally {
+    // A SECOND SWEEP, BY LINEAGE RATHER THAN BY PORT: the "asked for
+    // an ephemeral one" case gets its bound port back from the kernel and never
+    // registers it in usedPorts, so the loop above never asks sweepTargets() about it
+    // and a standby it left behind (measured: one, ppid 1, 10s after this file's
+    // runner exited) was never swept. stamped() finds the whole lineage this
+    // file caused by env marker instead, whatever port it landed on.
+    await reapStamped(process.env.CACHE_FIX_TEST_LINEAGE);
   }
-
-  // A SECOND SWEEP, BY LINEAGE RATHER THAN BY PORT: the "asked for
-  // an ephemeral one" case gets its bound port back from the kernel and never
-  // registers it in usedPorts, so the loop above never asks sweepTargets() about it
-  // and a standby it left behind (measured: one, ppid 1, 10s after this file's
-  // runner exited) was never swept. stamped() finds the whole lineage this
-  // file caused by env marker instead, whatever port it landed on.
-  await reapStamped(process.env.CACHE_FIX_TEST_LINEAGE);
 });

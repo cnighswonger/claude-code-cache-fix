@@ -825,15 +825,18 @@ describe("zero-downtime reload", () => {
 // instead would reach into a neighbouring file's live fixture, since node runs
 // test files concurrently in their own processes.
 after(async () => {
-  for (let i = 0; i < 6; i++) {
-    let any = false;
-    for (const q of sweepTargets(usedPorts)) {
-      try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+  try {
+    for (let i = 0; i < 6; i++) {
+      let any = false;
+      for (const q of sweepTargets(usedPorts)) {
+        try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
+      }
+      if (!any && i) break;
+      await new Promise((r) => setTimeout(r, 700));
     }
-    if (!any && i) break;
-    await new Promise((r) => setTimeout(r, 700));
+  } finally {
+    await reapStamped(lineage);
   }
-  await reapStamped(lineage);
 });
 
 // close() MUST RESOLVE AFTER shutdown() HAS ALREADY UNBOUND.
