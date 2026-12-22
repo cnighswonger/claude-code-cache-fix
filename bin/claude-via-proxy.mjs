@@ -529,10 +529,12 @@ function holderVerdict(port, pid) {
 // `/` or `-` follows it and no `.js`, `.mjs` or `.cjs` precedes it. Where that cannot
 // tell, "not ours". Another project's own `node proxy/server.mjs` cannot be told from
 // ours by its command line.
+// `node` may carry a version (`node22`, `node-22.3`): some distributions install it so, and
+// we start our children with `process.execPath`, which is that name.
 // test/proc-helpers.mjs OURS is a different rule for a different job (a test's sweep).
 const IN_PATH = String.raw`(?:[^ ]|(?<!\.[cm]?js) (?![/-]))`;
 const OUR_CMD = new RegExp(
-  String.raw`^(?:/${IN_PATH}*/|[^ ]*/)?node(?:js)?` +
+  String.raw`^(?:/${IN_PATH}*/|[^ ]*/)?node(?:js)?(?:-?\d+(?:\.\d+)*)?` +
   // Options: these three take the next word; with `-e` or `-p` there is no script.
   String.raw`(?: (?:-r|--require|--import) ${IN_PATH}+?| (?!-(?:r|e|p|pe|-require|-import|-eval|-print)(?: |$))-[^ ]*)*` +
   // The script: a path with blanks in it is absolute.

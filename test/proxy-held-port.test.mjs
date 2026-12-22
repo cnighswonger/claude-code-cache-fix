@@ -1650,6 +1650,10 @@ exec '${ps}' "$@"
         `/usr/local/bin/node ${lib}/proxy/server.mjs`,
         "node proxy/server.mjs",
         `/usr/bin/nodejs ${lib}/proxy/server.mjs`,
+        // Some distributions name the binary by version, and `process.execPath` is that name.
+        `/usr/bin/node-22 ${lib}/proxy/server.mjs`,
+        `/usr/bin/node-22.3 ${lib}/proxy/server.mjs`,
+        "node22 /x/bin/cache-fix-proxy run-service",
         "node /opt/homebrew/bin/cache-fix-proxy server",
         `node --max-old-space-size=4096 ${lib}/proxy/server.mjs`,
         `node --import /opt/x/register.mjs ${lib}/proxy/server.mjs`,
@@ -1674,6 +1678,8 @@ exec '${ps}' "$@"
         "vim proxy/server.mjs",
         "/usr/bin/vim /usr/bin/node /srv/proxy/server.mjs",
         "node --test test/gap-relay-chain.test.mjs",
+        `node-exporter ${lib}/proxy/server.mjs`,
+        `/usr/bin/nodemon ${lib}/proxy/server.mjs`,
       ];
       // `ps` ends its line with a newline.
       assert.deepEqual({ missed: ours.filter((c) => !OUR_CMD.test(`${c}\n`)),
