@@ -1,6 +1,6 @@
 import { resolveSessionId } from "./cache-telemetry.mjs";
 
-const TTL_MAIN =(process.env.CACHE_FIX_TTL_MAIN || "1h").toLowerCase();
+const TTL_MAIN = (process.env.CACHE_FIX_TTL_MAIN || "1h").toLowerCase();
 const TTL_SUBAGENT = (process.env.CACHE_FIX_TTL_SUBAGENT || "1h").toLowerCase();
 const AGENT_SDK_PREFIX = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
 
