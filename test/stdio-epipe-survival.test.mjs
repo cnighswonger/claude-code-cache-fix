@@ -48,21 +48,18 @@ const cleanEnv = () => {
   for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
                    "ALL_PROXY", "all_proxy", "CACHE_FIX_UPSTREAM_PROXY", "CACHE_FIX_REQUIRE_HOP",
                    "CACHE_FIX_STANDBY", "LISTEN_FDS", "LISTEN_PID"]) delete env[k];
-  // ASSIGNED, not deleted: proxy/server.mjs:1519 gates on `!== "off"`, so an
-  // absent var reads as self-heal ON. A delete only clears an ambient value —
-  // where the shell already had CACHE_FIX_SELF_HEAL=off, deleting it would
-  // have turned self-heal back ON, the opposite of this file's premise.
+  // ASSIGNED, not deleted: the self-heal tick in proxy/server.mjs gates on
+  // `!== "off"`, so an absent var reads as self-heal ON. A delete only clears an
+  // ambient value: where the shell already had CACHE_FIX_SELF_HEAL=off, deleting
+  // it would turn self-heal back ON, the opposite of this file's premise.
   Object.assign(env, { CACHE_FIX_SELF_HEAL: "off" });
   return env;
 };
 const settle = (ms) => new Promise((r) => setTimeout(r, ms));
 
 describe("a dead stdio reader does not kill the port's process", () => {
-  // cleanEnv() DELETES CACHE_FIX_SELF_HEAL rather than forcing it "off", but
-  // proxy/server.mjs:1519 gates on `!== "off"` — so where the ambient shell
-  // already exported CACHE_FIX_SELF_HEAL=off, the delete REMOVES that "off"
-  // and self-heal ends up ON, the opposite of what this file's own comment
-  // above cleanEnv() claims.
+  // Pins the assignment in cleanEnv(): "off" has to survive a shell that already
+  // exported it, which is where a delete would turn self-heal ON.
   it("cleanEnv() forces self-heal off even when the ambient shell already set it off", () => {
     const had = "CACHE_FIX_SELF_HEAL" in process.env;
     const prior = process.env.CACHE_FIX_SELF_HEAL;

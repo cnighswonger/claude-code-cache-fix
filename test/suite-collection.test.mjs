@@ -165,10 +165,10 @@ test("a test that SIGKILLs a holder reaps the successor, holder first", () => {
 // then names a file for lacking a spelling it has -- which is the false
 // positive this guard was widened to remove, wearing the message's clothes.
 //
-// The exit hook is matched the tolerant way this file already uses at :88:
-// `process.on('exit'` and `process.on( "exit"` reap exactly as well as the
-// double-quoted, tight-spaced form, and reddening a file over its quoting is
-// the same false positive in a narrower dress.
+// The exit hook is matched the tolerant way "no test awaits a child's exit
+// without a deadline" matches it: `process.on('exit'` and `process.on( "exit"`
+// reap exactly as well as the double-quoted, tight-spaced form, and reddening a
+// file over its quoting is the same false positive in a narrower dress.
 const REAP_SPELLINGS = [
   [/armLineage\(/, /reapStamped\(/],
   [/process\.on\(\s*["']exit["']/, /process\.kill\(/],
@@ -253,7 +253,8 @@ test("the lineage predicate rejects code with no reap, and no half of a pairing 
   // `[/detached/, /kill\(/]` and `[/afterEach\(/, /kill/]` both pass every
   // assertion below while accepting a file that spawns detached, kills
   // something, and reaps nothing. Same contract this file puts on the
-  // CONCURRENCY roster at :1084 -- a new one is fine, add it HERE, deliberately.
+  // CONCURRENCY roster in "the suite derives its parallelism from the machine": a
+  // new one is fine, add it HERE, deliberately.
   assert.equal(REAP_SPELLINGS.length, 2,
     "a reap spelling was added or dropped without a fixture pair to say what it accepts " +
     "-- a new one is fine, add it here with a positive and a negative for each half");

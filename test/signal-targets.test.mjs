@@ -84,20 +84,26 @@ setTimeout(() => {}, 60_000);
 });
 
 // Every other signal site reads its targets from the same place, so the row above
-// covers them only if they all go through sweepTargets(): a pid taken from onPort
-// or listeners() in any test file signals a neighbour's live launcher once the OS
-// recycles the number. Static, because each site selects inline. Every process.kill
+// covers them only if they all go through sweepTargets(): a pid taken from onPort,
+// ours() or listeners() in any test file signals a neighbour's live launcher once the
+// OS recycles the number. Static, because each site selects inline. Every process.kill
 // is walked back through the nearest earlier binding of each name it reads (a loop
-// variable, a parent read with ps) and must not arrive at either call. Straight-line
-// only: a name re-bound on a branch is followed through its last binding alone.
+// variable, a parent read with ps) and must not arrive at any of those calls.
+// Straight-line only: a name re-bound on a branch is followed through its last
+// binding alone.
 const fromPort = (src, expr, at) =>
-  /\b(?:listeners|onPorts?)\(/.test(expr) ||
+  /\b(?:listeners|onPorts?|ours)\(/.test(expr) ||
   [...expr.matchAll(/(?<![.\w])[A-Za-z_]\w*/g)].some(([name]) => {
     const last = [...src.slice(0, at).matchAll(new RegExp(`\\b${name}(?: = | of )([^;{]*)`, "g"))].pop();
     return last !== undefined && fromPort(src, last[1], last.index);
   });
 
 it("no test file takes signal targets straight from onPort or listeners(), only through sweepTargets", () => {
+  // The walk has to know every lookup that selects by port number alone.
+  for (const lookup of ["listeners", "onPort", "ours"]) {
+    const loop = `for (const p of ${lookup}(port)) `;
+    assert.ok(fromPort(loop, "p", loop.length), `a signal fed from ${lookup}(port) passes this guard`);
+  }
   const dir = fileURLToPath(new URL(".", import.meta.url));
   const bad = [];
   for (const f of readdirSync(dir).filter((f) => f.endsWith(".test.mjs") && f !== "signal-targets.test.mjs")) {

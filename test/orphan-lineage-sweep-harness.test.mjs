@@ -30,12 +30,13 @@ it("reaps the standby the lineage sweep in proxy-held-port.test.mjs is meant to 
     for (const k of HOP_ENV) delete env[k];
     // 40s: above the WHOLE nested process's tolerated worst case, not the happy
     // path, and not just the case's own budget — this timeout waits for
-    // after() too. The case (proxy-held-port.test.mjs) tolerates 15s to bind
-    // (:2386) + 5s relay wait (:2389) + 500ms settle (:2401) = 20.5s, and CI
-    // has really exceeded 10s on a boot (:83-84). Its file-level after()
-    // (:2410) then runs two more retry loops before it can exit — a port
-    // sweep and reapStamped (proc-helpers.mjs:126), each up to 6 * 700ms —
-    // adding up to 8.4s more. ~28.9s tolerated end to end.
+    // after() too. The case in proxy-held-port.test.mjs ("leaves a standby for
+    // the file-level sweep to find") tolerates 15s to bind + 5s relay wait +
+    // 500ms settle = 20.5s, and CI has really exceeded 10s on a boot (see that
+    // file's note on bounding concurrency). Its file-level after() then runs two
+    // more retry loops before it can exit, a port sweep and reapStamped()
+    // (proc-helpers.mjs), each up to 6 * 700ms, adding up to 8.4s more.
+    // ~28.9s tolerated end to end.
     const NESTED_CEILING_MS = 40_000;
     const r = spawnSync(process.execPath,
       ["--test", "--test-name-pattern", "leaves a standby for the file-level sweep", testFile],
@@ -71,17 +72,17 @@ it("reaps the standby the lineage sweep in proxy-held-port.test.mjs is meant to 
   }
 });
 
-// shutdown-exit-code.test.mjs:32 and proxy-integration.test.mjs:75 both spawn
-// `process.execPath` with the RELATIVE script path "proxy/server.mjs" — so
-// the child's argv never has a `/` before `proxy/`. Measured argv, node
-// v24.11.1: OURS required a leading `/`, so byEnv() (which every one of
-// stamped()/ours()/armLineage()'s exit backstop routes through) never saw these
-// proxies at all.
+// startProxy() in shutdown-exit-code.test.mjs and the before() hook of
+// proxy-integration.test.mjs both spawn `process.execPath` with the RELATIVE
+// script path "proxy/server.mjs", so the child's argv never has a `/` before
+// `proxy/`. Measured argv, node v24.11.1: OURS required a leading `/`, so
+// byEnv() (which every one of stamped()/ours()/armLineage()'s exit backstop
+// routes through) never saw these proxies at all.
 it("OURS matches our own script spawned by a relative path, not a same-named test file", () => {
   assert.equal(OURS.test("/usr/bin/node proxy/server.mjs"), true,
     "OURS must match the exact argv shutdown-exit-code.test.mjs and proxy-integration.test.mjs spawn with, " +
     "or byEnv() filters every proxy those files start out of stamped()/armLineage()'s exit backstop and reapStamped()");
-  // The rule OURS exists to keep (proc-helpers.mjs:22-26): a bare filename
+  // The rule OURS exists to keep (the note on it in proc-helpers.mjs): a bare filename
   // that only happens to share a name with one of ours is NOT ours.
   assert.equal(OURS.test("node test/proxy-server.test.mjs"), false,
     "a same-named test file must still not match OURS");
@@ -92,12 +93,13 @@ it("OURS matches our own script spawned by a relative path, not a same-named tes
     "a path segment that only ends in \"proxy\" must not match OURS");
 });
 
-// Second half of the same gap: armLineage() installs only `process.on("exit")`,
-// and a SIGTERM under the default disposition never fires "exit" — so even a
-// working OURS reaps nothing on the path shutdown-exit-code.test.mjs's own
-// `finally { proc.kill("SIGKILL") }` is what actually stops today. Reproduces
-// the file child of `node --test` holding a lineage and dying to SIGTERM (or
-// SIGHUP — how a killed tmux window or a dropped ssh session ends a run here).
+// Second half of the same gap: a SIGTERM under the default disposition never
+// fires "exit", so an exit hook alone reaps nothing on that path. armLineage()
+// therefore turns SIGTERM, SIGINT and SIGHUP into a normal exit, and starts a
+// watchdog for the SIGKILL nothing in the process can catch. The cases below
+// reproduce the file child of `node --test` holding a lineage and dying to
+// SIGTERM, SIGHUP or SIGKILL (SIGHUP is how a killed tmux window or a dropped
+// ssh session ends a run here).
 const here = dirname(fileURLToPath(import.meta.url));
 const driverPath = join(here, "fixtures", "lineage-sigterm-child.mjs");
 const repoRoot = join(here, "..");

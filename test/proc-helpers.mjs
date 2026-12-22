@@ -44,13 +44,21 @@ export const cmdOf = (pid) => {
 //
 // Filtered HERE and not at the call sites, because it already existed at some of
 // them and the rest never got it.
+const LSOF_TIMEOUT_MS = 60_000;
 export function listeners(port) {
   try {
     return execFileSync("lsof", ["-nP", "-t", `-iTCP@127.0.0.1:${port}`, "-sTCP:LISTEN"],
-                        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+                        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+                          timeout: LSOF_TIMEOUT_MS, killSignal: "SIGKILL" })
       .trim().split("\n").filter(Boolean)
       .filter((p) => OURS.test(cmdOf(p)));
-  } catch { return []; }
+  } catch (e) {
+    // A stuck lsof answered nothing, and [] would read as "nothing is on the port".
+    if (e.code === "ETIMEDOUT") {
+      throw new Error(`lsof did not answer within ${LSOF_TIMEOUT_MS / 1000}s for port ${port}`);
+    }
+    return [];
+  }
 }
 
 // EVERY FIXTURE ON A PORT, LISTENING OR NOT.
@@ -150,12 +158,10 @@ export function killStamped(marker) {
   }
 }
 
-// ARM A FILE'S LINEAGE, ONE CALL. `=`, not `||=`: nothing calls this with
-// CACHE_FIX_TEST_LINEAGE already set in ITS OWN env (a harness passes a
-// marker back through LEAK_PROBE_FILE, never through env), so `||=` here
-// would only ever pick up an AMBIENT value the process inherited from
-// whatever started it — widening the sweep to a marker this file never
-// chose. Installs the synchronous exit-time SIGKILL backstop over it (see the
+// ARM A FILE'S LINEAGE, ONE CALL. `=`, not `||=`: this module has already set
+// CACHE_FIX_TEST_LINEAGE to the runner's `sweep-<pid>` tag when it loaded
+// (below), so `||=` would keep that and the file's own marker would never be
+// set. Installs the synchronous exit-time SIGKILL backstop over it (see the
 // note this replaces in proxy-held-port.test.mjs: `after()` is async and can
 // be skipped by a crash before teardown) and returns the marker so the
 // caller can also `await reapStamped(marker)` from its own async teardown.

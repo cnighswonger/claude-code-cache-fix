@@ -62,8 +62,9 @@ function classify(body) {
 const usedPorts = [];
 // A MARKER PER CASE. The cases of this file run side by side in one runner and share its
 // lineage, and freePort() can hand one case a number a sibling has just let go. Every
-// process a case launches carries its number in CACHE_FIX_TEST_CASE, and the case's own
-// sweeps select through `sweepTargets(ports, caseId)`: what bears that number, nothing else.
+// case that sweeps by port gives what it launches its number in CACHE_FIX_TEST_CASE and
+// sweeps through `sweepTargets(ports, caseId)`: what bears that number, nothing else.
+// What the other cases launch is left to the file-level sweeps.
 let caseSeq = 0;
 // The shared allocator plus this file's own cleanup registry — the registry is
 // file-local (its after() hook sweeps it), the allocation is not.
