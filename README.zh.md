@@ -348,6 +348,7 @@ curl http://127.0.0.1:9801/health
 | `CACHE_FIX_ADVISOR_UPGRADE_THRESHOLD` | `80` | 触发层级顾问推荐升级的预测 Q7d 百分比。 |
 | `CACHE_FIX_ADVISOR_DOWNGRADE_THRESHOLD` | `20` | 触发层级顾问推荐降级的预测 Q7d 百分比（与 `DOWNGRADE_WEEKS` 连续周数门控配对）。 |
 | `CACHE_FIX_ADVISOR_DOWNGRADE_WEEKS` | `2` | 在层级顾问推荐降级前，需要连续完成的周数低于降级阈值。单周下降从不触发；单周峰值确实会触发升级（被限制的成本不对称性）。 |
+| `CACHE_FIX_USAGE_LOG_RETENTION_DAYS` | 未设置 | 默认关闭：`usage-log` 扩展不会从 `usage.jsonl` 中删除任何内容。设置为正整数天数后，每个代理进程最多每天清理一次早于该天数的行；首次清理会删除保留期之前的所有行。其他任何值都保持关闭。 |
 
 ### 企业环境（代理、自定义 CA）
 
@@ -1221,7 +1222,7 @@ token 阈值锚定到观察到的 ~382K-token 触发点并有余量；警告设�
 
 ### `usage-log` 扩展和 `MeterRowSchema v:1` 线格式
 
-`usage-log` 扩展（通过 `proxy/extensions.json` 选择）在 `~/.claude/usage.jsonl` 中为每个 API 响应追加一行 JSON。行形状是 `MeterRowSchema v:1` —— 由 [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter) 的严格模式验证的跨仓库契约。以下每个字段在每次调用中捕获：
+`usage-log` 扩展（通过 `proxy/extensions.json` 选择）在 `~/.claude/usage.jsonl` 中为每个 API 响应追加一行 JSON。行形状是 `MeterRowSchema v:1` —— 由 [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter) 的严格模式验证的跨仓库契约。除非将 `CACHE_FIX_USAGE_LOG_RETENTION_DAYS` 设置为正整数，否则该文件会无限增长；设置后，早于该天数的行会被清理，每个代理进程最多每天一次。以下每个字段在每次调用中捕获：
 
 | 字段 | 类型 | 来源 |
 |---|---|---|

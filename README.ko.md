@@ -348,6 +348,7 @@ curl http://127.0.0.1:9801/health
 | `CACHE_FIX_ADVISOR_UPGRADE_THRESHOLD` | `80` | 계층 어드바이저가 업그레이드 권고를 트리거하는 예상 Q7d 백분율입니다. |
 | `CACHE_FIX_ADVISOR_DOWNGRADE_THRESHOLD` | `20` | 계층 어드바이저가 다운그레이드 권고를 트리거하는 예상 Q7d 백분율 (연속 주 수준과 함께 사용). |
 | `CACHE_FIX_ADVISOR_DOWNGRADE_WEEKS` | `2` | 계층 어드바이저가 다운그레이드 권고를 하기 전에 연속적으로 낮은 임계값 아래의 주 수입니다. 단일 주 감소는 트리거되지 않으며, 단일 주 피크는 업그레이드를 트리거합니다 (비용 비대칭성). |
+| `CACHE_FIX_USAGE_LOG_RETENTION_DAYS` | 설정되지 않음 | 기본적으로 꺼져 있어 `usage-log` 확장은 `usage.jsonl`에서 아무것도 삭제하지 않습니다. 일수를 양의 정수로 설정하면 그보다 오래된 행을 프록시 프로세스당 하루에 최대 한 번 삭제하며, 첫 삭제 때 보관 기간보다 오래된 행이 모두 지워집니다. 그 밖의 값을 지정하면 꺼진 상태가 유지됩니다. |
 
 ### 기업 환경 (프록시, 사용자 CA)
 
@@ -1218,7 +1219,7 @@ export CACHE_FIX_THINKING_DISPLAY=disabled
 
 ### `usage-log` 확장 및 `MeterRowSchema v:1` 와이어 포맷
 
-`usage-log` 확장(프록시/extensions.json을 통해 선택적)은 `~/.claude/usage.jsonl`에 API 응답당 하나의 JSON 라인을 추가합니다. 행 형식은 `MeterRowSchema v:1`입니다 — [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter)의 엄격한 스키마로 유효성 검사된 크로스-리포 컨트랙트입니다. 아래 모든 필드는 호출당 캡처됩니다:
+`usage-log` 확장(프록시/extensions.json을 통해 선택적)은 `~/.claude/usage.jsonl`에 API 응답당 하나의 JSON 라인을 추가합니다. 행 형식은 `MeterRowSchema v:1`입니다 — [`claude-code-meter`](https://github.com/cnighswonger/claude-code-meter)의 엄격한 스키마로 유효성 검사된 크로스-리포 컨트랙트입니다. `CACHE_FIX_USAGE_LOG_RETENTION_DAYS`를 양의 정수로 설정하지 않으면 파일은 제한 없이 커집니다. 설정하면 그 일수보다 오래된 행을 프록시 프로세스당 하루에 최대 한 번 삭제합니다. 아래 모든 필드는 호출당 캡처됩니다:
 
 | 필드 | 유형 | 출처 |
 |---|---|---|
