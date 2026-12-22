@@ -383,8 +383,9 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {}, port: ta
 }
 
 // A NEIGHBOUR CAN TAKE THE NUMBER freePort() LET GO before the launcher binds it.
-// The launcher then exits, which is known at once and says why, and the fixture
-// takes another number. Staged with a listener of our own on the number.
+// Under `server` the launcher then exits, which is known at once and says why, and
+// the fixture takes another number. `run-service` may instead exit 0 in silence:
+// that fails at once and is not retried. Staged with a listener of our own.
 it("says what the launcher said when it exits before the port is up, and retakes a taken port", async () => {
   const squatter = net.createServer((c) => c.destroy());
   await new Promise((r) => squatter.listen(0, "127.0.0.1", r));
@@ -454,24 +455,28 @@ const healthGet = (port) => new Promise((res) => {
   const q = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 15_000 }, (r) => {
     let b = ""; r.on("data", (d) => (b += d));
     r.on("end", () => res(r.statusCode === 200 ? "ok" : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
+    r.on("close", () => res("ERR:ECONNRESET"));
   });
   q.on("error", (e) => res(`ERR:${e.code}`));
   q.on("timeout", () => { q.destroy(); res("ERR:ETIMEDOUT"); });
 });
 
 it("hands classify only strings, and counts a refusal, from the forced-kill probe", async () => {
-  const answer = (status, body) => new Promise((res) => {
-    const srv = http.createServer((q, r) => { r.statusCode = status; r.end(body); });
+  const serve = (handler) => new Promise((res) => {
+    const srv = http.createServer(handler);
     srv.listen(0, "127.0.0.1", () => res(srv));
   });
+  const answer = (status, body) => serve((q, r) => { r.statusCode = status; r.end(body); });
   const gap = await answer(503, '{"carrying":"gap-relay"}');
   const bad = await answer(502, "bad gateway");
+  const half = await serve((q, r) => { r.writeHead(200, { "content-length": 10 }); r.write("ok", () => r.destroy()); });
   const dead = Number(new URL(DEAD_HOP).port);    // below every bind-to-0 number: ECONNREFUSED
   try {
     assert.equal(await healthGet(dead).then(classify), OUTAGE.REFUSED, "an unowned port is a refusal");
     assert.equal(await healthGet(gap.address().port).then(classify), null, "a carrying gap is not an outage");
     assert.equal(await healthGet(bad.address().port).then(classify), OUTAGE.RESET, "a 502 is a cut");
-  } finally { gap.close(); bad.close(); }
+    assert.equal(await healthGet(half.address().port).then(classify), OUTAGE.RESET, "a reply cut mid-body is a cut");
+  } finally { gap.close(); bad.close(); half.close(); }
 });
 
 it("cuts nothing on the held port while the proxy restarts", async () => {
