@@ -126,9 +126,7 @@ export function ours(port) {
 // self-heal successor or a standby relay a case never asked freePort() for
 // (born on a kernel-picked port nobody recorded) is still ours to find here,
 // because every spawn in this tree forwards `{...process.env, ...}` and so
-// inherits whatever the top of the file stamped. Same two platforms as ours();
-// unverified on macOS (no live box to measure this leg on) — a case there
-// still has the port sweep above as its floor, so nothing regresses.
+// inherits whatever the top of the file stamped. Same two platforms as ours().
 export function stamped(marker) {
   // Escaped: a marker built from a pid and Date.now() has no regex metachars
   // today, but the marker is a caller-supplied string and `.` alone would
