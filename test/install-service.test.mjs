@@ -4,6 +4,7 @@ import { mkdtemp, readFile, writeFile, rm, readdir, mkdir } from "node:fs/promis
 import { tmpdir, platform } from "node:os";
 import { join, dirname } from "node:path";
 import { execFile } from "node:child_process";
+import { createServer } from "node:net";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
@@ -799,7 +800,8 @@ test("install() CLI orchestration: --force overwrites existing service file (lin
 
 // --- Back-compat: subcommand dispatch must not eat wrapper-mode args ---
 
-test("dispatch back-compat: --proxy-port + claude-arg passes through to wrapper mode", async () => {
+// Runs wrapper mode with a stand-in claude that prints what it was handed.
+async function runWrapper(...wrapperArgs) {
   // Write a tiny intercept script so CACHE_FIX_CLAUDE_CMD can be a clean
   // `node <path>` (no embedded spaces in arg payload — the wrapper splits
   // CACHE_FIX_CLAUDE_CMD naively on whitespace).
@@ -810,28 +812,52 @@ test("dispatch back-compat: --proxy-port + claude-arg passes through to wrapper 
     'process.stdout.write("INTERCEPT:" + JSON.stringify({argv: process.argv.slice(2), base: process.env.ANTHROPIC_BASE_URL}));\n',
   );
   try {
-    // The wrapper really BINDS the port, so any number chosen here can already
-    // be taken. 0 lets the OS assign it at bind time, and the URL carries the
-    // port the proxy reports.
-    const { stdout } = await execFileP(
-      process.execPath,
-      [BIN, "--proxy-port", "0", "some-claude-arg", "--another"],
-      {
-        env: {
-          ...process.env,
-          CACHE_FIX_CLAUDE_CMD: `${process.execPath} ${interceptScript}`,
-        },
-        timeout: 15000,
+    return await execFileP(process.execPath, [BIN, ...wrapperArgs], {
+      env: {
+        ...process.env,
+        // Inherited values must not stand in for what the wrapper has to set.
+        ANTHROPIC_BASE_URL: "",
+        CACHE_FIX_PROXY_PORT: "9801",
+        CACHE_FIX_CLAUDE_CMD: `${process.execPath} ${interceptScript}`,
       },
-    );
-    const match = stdout.match(/INTERCEPT:(\{.*\})/);
-    assert.ok(match, `expected wrapper-intercept JSON in stdout; got: ${JSON.stringify(stdout)}`);
-    const parsed = JSON.parse(match[1]);
-    assert.deepEqual(parsed.argv, ["some-claude-arg", "--another"], "wrapper-mode args must reach the claude command");
-    const bound = Number(/^http:\/\/127\.0\.0\.1:(\d+)$/.exec(parsed.base)?.[1]);
-    assert.ok(bound > 0 && bound !== 9801, `ANTHROPIC_BASE_URL must carry the port --proxy-port 0 bound: ${parsed.base}`);
+      timeout: 15000,
+    });
   } finally {
     await rm(dir, { recursive: true, force: true });
+  }
+}
+
+test("dispatch back-compat: --proxy-port + claude-arg passes through to wrapper mode", async () => {
+  // The wrapper really BINDS the port, so any number chosen here can already
+  // be taken. 0 lets the OS assign it at bind time, and the URL carries the
+  // port the proxy reports.
+  const { stdout } = await runWrapper("--proxy-port", "0", "some-claude-arg", "--another");
+  const match = stdout.match(/INTERCEPT:(\{.*\})/);
+  assert.ok(match, `expected wrapper-intercept JSON in stdout; got: ${JSON.stringify(stdout)}`);
+  const parsed = JSON.parse(match[1]);
+  assert.deepEqual(parsed.argv, ["some-claude-arg", "--another"], "wrapper-mode args must reach the claude command");
+  const bound = Number(/^http:\/\/127\.0\.0\.1:(\d+)$/.exec(parsed.base)?.[1]);
+  assert.ok(bound > 0 && bound !== 9801, `ANTHROPIC_BASE_URL must carry the port --proxy-port 0 bound: ${parsed.base}`);
+});
+
+test("dispatch back-compat: a taken --proxy-port <N> fails the wrapper", async () => {
+  // Port 0 cannot show that a nonzero N is honoured. N is held here for the
+  // whole run, so only a wrapper that binds somewhere else can reach claude.
+  const holder = createServer((socket) => socket.destroy());
+  await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+  try {
+    await assert.rejects(
+      runWrapper("--proxy-port", String(holder.address().port), "some-claude-arg"),
+      (err) => {
+        assert.equal(err.killed, false, "a timeout kill is not the expected exit");
+        assert.ok(err.code > 0, `wrapper must exit nonzero: ${err.code}`);
+        assert.doesNotMatch(err.stdout, /INTERCEPT:/);
+        return true;
+      },
+      "wrapper must not start claude while --proxy-port is taken",
+    );
+  } finally {
+    holder.close();
   }
 });
 
