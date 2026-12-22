@@ -21,11 +21,61 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { listeners, ours } from "./proc-helpers.mjs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cmdOf, listeners, lsofListeners, ours } from "./proc-helpers.mjs";
+
+// Resolves to the first line a child prints, so no case sleeps to wait for it.
+const firstLine = (kid) => new Promise((resolve, reject) => {
+  kid.stdout.once("data", (d) => resolve(String(d).trim()));
+  kid.once("exit", (code) => reject(new Error(`child exited ${code} before it listened`)));
+});
 
 
 describe("fixture reaping", () => {
+  it("probes listeners and command lines without a subprocess where /proc exists",
+     { skip: !existsSync("/proc/net/tcp") && "no /proc on this host" }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccf-probe-"));
+    mkdirSync(join(dir, "bin"), { recursive: true });
+    // One process, two listeners: ours by path, and a stranger's it spawns.
+    const server = `require("node:net").createServer().listen(0, "127.0.0.1", ` +
+      `function () { console.log(this.address().port); });`;
+    const script = join(dir, "bin", "listener.mjs");
+    writeFileSync(script,
+      `import { createRequire } from "node:module";\n` +
+      `const require = createRequire(import.meta.url);\n${server}\n`);
+    const stdio = ["ignore", "pipe", "ignore"];
+    const kid = spawn(process.execPath, [script], { stdio });
+    const stranger = spawn(process.execPath, ["-e", server], { stdio });
+    const path = process.env.PATH;
+    try {
+      const [port, theirs] = (await Promise.all([firstLine(kid), firstLine(stranger)])).map(Number);
+      const free = await new Promise((r) => {
+        const s = net.createServer();
+        s.listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => r(p)); });
+      });
+
+      // An empty directory as PATH: neither lsof nor ps can be started.
+      process.env.PATH = dir;
+      const got = listeners(port);
+      const cmd = cmdOf(kid.pid);
+      const none = listeners(free);
+      const foreign = listeners(theirs);
+      process.env.PATH = path;
+
+      assert.deepEqual(got, [String(kid.pid)]);
+      assert.equal(cmd, `${process.execPath} ${script}`);
+      assert.deepEqual(none, []);
+      assert.deepEqual(foreign, [], "a listener that does not match OURS was returned");
+      assert.deepEqual(lsofListeners(port), got);
+      assert.deepEqual(lsofListeners(free), []);
+    } finally {
+      process.env.PATH = path;
+      kid.kill("SIGKILL");
+      stranger.kill("SIGKILL");
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("finds a fixture that is no longer listening", async () => {
     assert.equal(typeof ours, "function",
       "proc-helpers exports no ours() — cleanup can still only see listeners, and a " +
