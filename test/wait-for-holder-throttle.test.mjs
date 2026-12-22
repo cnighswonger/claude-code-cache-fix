@@ -11,6 +11,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import http from "node:http";
+import { PassThrough } from "node:stream";
 import { freePort, waitForHolder } from "./proc-helpers.mjs";
 
 describe("waitForHolder throttles its poll", () => {
@@ -76,17 +77,18 @@ describe("waitForHolder with the launcher it spawned", () => {
   });
 
   it("ends on the child's exit, trusting no later 200, with its stderr already read", async () => {
-    // The last line comes from a grandchild AFTER the child has exited, so it is
-    // readable only if the wait held on for the pipe to end.
-    const late = "setTimeout(() => process.stderr.write('cannot bind'), 500)";
-    const child = spawn(process.execPath, ["-e",
-      `require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(late)}], ` +
-      `{ stdio: ["ignore", "ignore", "inherit"] }).unref(); process.exitCode = 3;`],
-      { stdio: ["ignore", "ignore", "pipe"] });
+    // A stand-in for an exited child, so no process has to start in time. Its
+    // last line arrives after the wait has begun, so it is readable only if the
+    // wait held on for the stream to end.
+    const child = { exitCode: 3, signalCode: null, stderr: new PassThrough() };
     let err = "";
     child.stderr.on("data", (d) => { err += d; });
-    const body = await waitForHolder(await freePort(), { child, probe: async () => "ok" });
-    assert.match(body, /^ERR:child exited.*\b3\b/);
+    let probes = 0;
+    // Only a helper that misses the exit ever reaches this ceiling.
+    const wait = waitForHolder(0, { child, ceilingMs: 1_000, probe: async () => { probes++; return "ok"; } });
+    setImmediate(() => child.stderr.end("cannot bind"));
+    assert.match(await wait, /^ERR:child exited.*\b3\b/);
+    assert.equal(probes, 1, "the wait polled on after the child's exit");
     assert.equal(err, "cannot bind");
   });
 });
