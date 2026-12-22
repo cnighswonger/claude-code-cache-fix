@@ -32,10 +32,10 @@ async function withEnv(envOverrides, fn) {
   }
 }
 
-async function loadAndRun(body, envOverrides = {}) {
+async function loadAndRun(body, envOverrides = {}, headers = {}) {
   return withEnv(envOverrides, async () => {
     const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
-    const ctx = { body, headers: {}, meta: {} };
+    const ctx = { body, headers, meta: {} };
     await runOnRequest(ctx, exts);
     return ctx;
   });
@@ -251,4 +251,132 @@ test("[pipeline #22] CACHE_FIX_TTL_MAIN=1h + detected 5m → blocks injected wit
   const lastBlock = lastMsg.content[lastMsg.content.length - 1];
   assert.deepEqual(lastBlock.cache_control, { type: "ephemeral", ttl: "5m" },
     "auto-detection must upgrade explicit 1h-env to 5m when payload shows 5m markers");
+});
+
+// --- an asked 1h (a 1h marker or the extended-cache-ttl beta) decides first, over the agent id and the SDK line;
+// an agent request that asks none is a subagent ---
+
+const bareBody = () => ({
+  system: [{ type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude.", cache_control: { type: "ephemeral" } }],
+  messages: [{ role: "user", content: [{ type: "text", text: "Run the step", cache_control: { type: "ephemeral" } }] }],
+});
+const AGENT = { "x-claude-code-agent-id": "pipeline-light" };
+
+test("[pipeline #23] main's explicit 1h on a user-message marker (stripped by normalize) → message marker stays 1h", async () => {
+  const body = {
+    system: [{ type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral", ttl: "1h" } }],
+    messages: [{
+      role: "user",
+      content: [
+        { type: "text", text: "older turn", cache_control: { type: "ephemeral", ttl: "1h" } },
+        { type: "text", text: "latest turn" },
+      ],
+    }],
+  };
+  const ctx = await loadAndRun(body, { CACHE_FIX_TTL_SUBAGENT: "5m" }, AGENT);
+  assert.equal(ctx.meta._ttlExplicit1h, true);
+  assert.equal(ctx.body.messages[0].content[0].cache_control, undefined, "normalize stripped the original marker");
+  assert.deepEqual(ctx.body.messages[0].content[1].cache_control, { type: "ephemeral", ttl: "1h" });
+});
+
+test("[pipeline #24] agent-id header, no ttl anywhere → subagent ttl", async () => {
+  const ctx = await loadAndRun(bareBody(), { CACHE_FIX_TTL_SUBAGENT: "5m" }, AGENT);
+  assert.equal(ctx.meta._ttlExplicit1h, false);
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "5m" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });
+});
+
+test("[pipeline #25] no agent-id header, no ttl anywhere → main ttl", async () => {
+  const ctx = await loadAndRun(bareBody(), { CACHE_FIX_TTL_SUBAGENT: "5m" });
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "1h" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "1h" });
+});
+
+test("[pipeline #27] no agent-id header, SDK prefix, no ttl anywhere → subagent ttl", async () => {
+  const body = bareBody();
+  body.system[0].text = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const ctx = await loadAndRun(body, { CACHE_FIX_TTL_SUBAGENT: "5m" });
+  assert.deepEqual(ctx.body.system[0].cache_control, { type: "ephemeral", ttl: "5m" });
+  assert.deepEqual(ctx.body.messages[0].content[0].cache_control, { type: "ephemeral", ttl: "5m" });
+});
+
+test("[pipeline #28] a session with no agent id keeps its create's ttl on its continue; another session keeps main", async () => {
+  const sdk = bareBody();
+  sdk.system[0].text = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const session = (id) => ({ "x-claude-code-session-id": id });
+  await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
+    const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
+    for (const [name, body, headers, want] of [
+      ["create", { ...sdk, thread: { type: "create" } }, session("headless-bare"), "5m"],
+      ["continue", { ...bareBody(), thread: { type: "continue" } }, session("headless-bare"), "5m"],
+      ["another session", { ...bareBody(), thread: { type: "continue" } }, session("headless-other"), "1h"],
+    ]) {
+      await runOnRequest({ body, headers, meta: {} }, exts);
+      assert.equal(body.system[0].cache_control.ttl, want, name);
+      assert.equal(body.messages[0].content[0].cache_control.ttl, want, name);
+    }
+  });
+});
+
+// --- one message ttl per agent, whatever role carries the client's marker ---
+
+test("[pipeline #26] every message marker takes the agent's ttl, a system-role one too", async () => {
+  const sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const cc = () => ({ type: "ephemeral" });
+  const msg = (role, text, cache_control = cc()) => ({ role, content: [{ type: "text", text, cache_control }] });
+  const asks1h = () => msg("system", "hook", { type: "ephemeral", ttl: "1h" });
+  const rows = [
+    // [name, headers, system text, trailing messages, extra body, ttl of every message marker]
+    ["create, user", AGENT, sdk, [msg("user", "a")], { thread: { id: "t1" } }, "5m"],
+    ["create, system role", AGENT, sdk, [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
+    // With no SDK prefix, the agent id alone makes this one a subagent.
+    ["continue, system role", AGENT, "billing", [msg("system", "hook")], { thread: { id: "t1" } }, "5m"],
+    ["no thread, user then system role", AGENT, sdk, [msg("user", "a"), msg("system", "hook")], {}, "5m"],
+    ["main thread, system role", {}, SYSTEM_PROMPT, [msg("system", "hook")], {}, "1h"],
+    // No agent id and an explicit 1h: the main session of an SDK client, whose create alone carries the prefix.
+    ["headless create", { "x-claude-code-session-id": "headless-1h" }, sdk, [asks1h()], { thread: { id: "t2" } }, "1h"],
+    ["headless continue", { "x-claude-code-session-id": "headless-1h" }, "billing", [asks1h()], { thread: { id: "t2" } }, "1h"],
+  ];
+  await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
+    const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
+    for (const [name, headers, system, tail, extra, want] of rows) {
+      const body = {
+        ...extra,
+        system: [{ type: "text", text: system, cache_control: cc() }],
+        messages: [{ role: "user", content: [{ type: "text", text: "go" }] }, { role: "assistant", content: [{ type: "text", text: "ok" }] }, ...tail],
+      };
+      await runOnRequest({ body, headers, meta: {} }, exts);
+      const markers = (blocks) => blocks.filter((b) => b.cache_control).map((b) => b.cache_control.ttl ?? "5m");
+      const inMessages = body.messages.flatMap((m) => markers(m.content));
+      assert.equal(body.messages.at(-1).content.at(-1).cache_control?.ttl, want, name);
+      assert.deepEqual(inMessages, inMessages.map(() => want), name);
+      const all = [...markers(body.system), ...inMessages];
+      assert.ok(!all.includes("5m") || all.lastIndexOf("1h") < all.indexOf("5m"), `${name}: 5m before 1h: ${all}`);
+    }
+  });
+});
+
+test("[pipeline #29] a bare SDK session takes the subagent ttl and an agent that asks 1h keeps it, create and continue", async () => {
+  const step = "You are Claude Code, Anthropic's official CLI for Claude, running within the Claude Agent SDK.";
+  const sdk = "You are a Claude agent, built on Anthropic's Claude Agent SDK.";
+  const cc = (ttl) => ({ type: "ephemeral", ...(ttl && { ttl }) });
+  const body = (type, system, ttl) => ({
+    thread: { type },
+    system: [{ type: "text", text: system, cache_control: cc(ttl) }],
+    messages: [{ role: "user", content: [{ type: "text", text: "Run the step", cache_control: cc(ttl) }] }],
+  });
+  const session = { "x-claude-code-session-id": "bare-step" };
+  await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
+    const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
+    for (const [name, sent, headers, want] of [
+      ["bare create", body("create", step), session, "5m"],
+      ["bare continue", body("continue", "billing"), session, "5m"],
+      ["asks 1h create", body("create", sdk, "1h"), AGENT, "1h"],
+      ["asks 1h continue", body("continue", "billing", "1h"), AGENT, "1h"],
+    ]) {
+      await runOnRequest({ body: sent, headers, meta: {} }, exts);
+      assert.equal(sent.system[0].cache_control.ttl, want, name);
+      assert.equal(sent.messages[0].content.at(-1).cache_control.ttl, want, name);
+    }
+  });
 });

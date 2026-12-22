@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import ext, { detectExistingTier } from "../proxy/extensions/ttl-tier-detect.mjs";
+import ext, { detectExistingTier, hasExplicit1h } from "../proxy/extensions/ttl-tier-detect.mjs";
 
 // --- Unit tests on detectExistingTier (directive tests #1-#8) ---
 
@@ -113,4 +113,26 @@ test("onRequest: idempotent (running twice yields same _ttlTier)", async () => {
   const first = ctx.meta._ttlTier;
   await ext.onRequest(ctx);
   assert.equal(ctx.meta._ttlTier, first);
+});
+
+// --- hasExplicit1h: any tools, system or message block asking ttl "1h" ---
+
+const one = { type: "ephemeral", ttl: "1h" };
+
+test("hasExplicit1h: true for a 1h marker on a tool, a system block or a message block", () => {
+  assert.equal(hasExplicit1h({ tools: [{ name: "t", cache_control: one }] }), true);
+  assert.equal(hasExplicit1h({ system: [{ type: "text", text: "s", cache_control: one }] }), true);
+  assert.equal(hasExplicit1h({ messages: [{ role: "user", content: [{ type: "text", text: "m", cache_control: one }] }] }), true);
+});
+
+test("hasExplicit1h: false for no markers, bare or 5m markers, and an empty body", () => {
+  assert.equal(hasExplicit1h({}), false);
+  assert.equal(hasExplicit1h({ system: [{ type: "text", text: "s", cache_control: { type: "ephemeral" } }] }), false);
+  assert.equal(hasExplicit1h({ system: [{ type: "text", text: "s", cache_control: { type: "ephemeral", ttl: "5m" } }] }), false);
+});
+
+test("onRequest: sets ctx.meta._ttlExplicit1h", async () => {
+  const ctx = { body: { tools: [{ name: "t", cache_control: one }] }, headers: {}, meta: {} };
+  await ext.onRequest(ctx);
+  assert.equal(ctx.meta._ttlExplicit1h, true);
 });
