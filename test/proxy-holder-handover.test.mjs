@@ -47,11 +47,13 @@ const probe = (port) => new Promise((res) => {
   r.on("timeout", () => { r.destroy(); res("ERR:ETIMEDOUT"); });
 });
 
-// The wait for the 200 after a self-heal. supervised() turns true when the new
-// holder BINDS; until its proxy takes the port the gap relay answers 503 on
-// purpose, so that alone is waited past. A refusal, reset or timeout is returned
-// at once and fails the case: from supervised() on, 10 self-heals at load 108 to
-// 233 gave 6,083 probes and every one was a 200.
+// The wait for the 200 after a self-heal. supervised() turns true once the new
+// holder's proxy or gap relay LISTENS (the holder's own handle is bound and
+// never listens). Before that the port may refuse, after it never. The gap relay
+// answers 503 on purpose until the proxy takes the port, so that alone is waited
+// past. A refusal, reset or timeout is returned at once and fails the case: from
+// supervised() on, 10 self-heals at load 108 to 233 gave 6,083 probes and every
+// one was a 200.
 async function past503(get, budgetMs) {
   const until = Date.now() + budgetMs;
   let after = await get();
