@@ -1395,7 +1395,7 @@ exec '${ps}' "$@"
         }
         assert.equal(old.exitCode !== null || old.signalCode !== null, handsOn,
           `the old holder is ${handsOn ? "still there" : "gone"}; taker stderr ${JSON.stringify(warned.slice(-400))}`);
-        if (!handsOn) assert.match(warned, /has NOT taken effect/);
+        if (!handsOn) assert.match(warned, /could not identify its holder; leaving the port alone\. .*may NOT have taken effect/);
       } finally {
         probing = false;
         await pump;

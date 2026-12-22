@@ -45,11 +45,9 @@ describe("probe bounding", () => {
     // Both hanging was the first cut, under a comment claiming "a fix that only
     // bounds one of them still hangs". That claim was false and the fixture is
     // why: holderPidOn opens `try { probe("lsof", …) } catch { return null }`,
-    // so a timing-out lsof returns before any `ps` runs — otherHolderOn takes
-    // the same shape and takeOver() then exits on `if (!incumbent)`. Measured:
-    // the whole run finished in 2.07s, i.e. two lsof timeouts and not one ps.
-    // The case passed while the `ps` sites it names were never executed, so an
-    // unbounded ps would have shipped under a green test.
+    // so a timing-out lsof returns before any `ps` runs, and otherHolderOn takes
+    // the same shape. The case passed while the `ps` sites it names were never
+    // executed, so an unbounded ps would have shipped under a green test.
     //
     // Answering lsof with pids is what carries execution INTO the ps call
     // sites; hanging there is what this case is for. lsof stays bounded by the
@@ -60,9 +58,9 @@ describe("probe bounding", () => {
       // Reached ONLY in the `ps` row, where lsof answers and ps hangs. In the
       // `lsof` row this is never executed: holderPidOn's `probe("lsof", …)` is
       // inside a try whose catch returns, so a timing-out lsof ends the call
-      // before any ps runs — measured with touch markers, the lsof marker
-      // appears and the ps marker never does, and that row completes in 2.06 s,
-      // i.e. exactly two 1 s lsof timeouts. Kept as a real answer rather than a
+      // before any ps runs. takeOver() asks three times before it gives up, so
+      // that row is four 1 s lsof timeouts (one is otherHolderOn's) and two
+      // 500 ms waits: about 5 s measured. Kept as a real answer rather than a
       // stub so the `ps` row exercises the fingerprint branch behind it.
       ps: "#!/bin/sh\necho 'node /usr/local/bin/cache-fix-proxy run-service'\n",
     };
@@ -110,7 +108,7 @@ describe("probe bounding", () => {
     // exit 0 reads as "already running your code", so it has to SAY it was not.
     if (hang === "ps") {
       assert.equal(settled.code, 0, `an unreadable holder must leave the run at exit 0. stderr: ${err.slice(-400)}`);
-      assert.match(err, new RegExp(`${port}: could not identify its holder.*NOT taken effect`),
+      assert.match(err, new RegExp(`${port}: could not identify its holder; leaving the port alone\\..*may NOT have taken effect`),
         "the run exited 0 in silence, so a deploy that did not take reads as one that did");
     }
   });

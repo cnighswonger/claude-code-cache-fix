@@ -1716,7 +1716,8 @@ function holdPort(rest) {
     // before signalling, so a second run-service against a healthy holder exits
     // 0 rather than churning it.
     const takeOver = (asks = 1) => {
-      // A look that could not tell, here or below, is asked again before it ends the run.
+      // takeOver() asks again on a look that could not tell, three asks in all;
+      // release() below looks once.
       const askAgain = () => asks < 3 ? void setTimeout(takeOver, 500, asks + 1) : leaveAlone();
       const incumbent = holderPidOn(port);
       if (incumbent === "holder") return settle(0);   // ours already; nothing to do
@@ -1757,15 +1758,15 @@ function holdPort(rest) {
       release();
     };
 
-    // The two answers that end the run WITHOUT a signal, said once here rather than
+    // The two answers that leave the port alone, said once here rather than
     // in the polled holderPidOn(). A stranger fails (1). An unreadable incumbent
     // exits 0 so a healthy holder of ours under fork pressure does not fail a
     // start, and says so, since that 0 otherwise reads as "already running it".
     const leaveAlone = (verdict) => {
       warn(verdict === "stranger"
         ? `[cache-fix] ${port} is held by a process that is not one of ours; leaving it alone\n`
-        : `[cache-fix] ${port}: could not identify its holder; nothing was ` +
-          `signalled or started. If this was a deploy, it has NOT taken effect.\n`);
+        : `[cache-fix] ${port}: could not identify its holder; leaving the port ` +
+          `alone. If this was a deploy, it may NOT have taken effect.\n`);
       return settle(verdict === "stranger" ? 1 : 0);
     };
 
