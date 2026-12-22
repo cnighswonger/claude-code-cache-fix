@@ -306,9 +306,9 @@ test("[pipeline #28] a session with no agent id keeps its create's ttl on its co
   await withEnv({ CACHE_FIX_TTL_SUBAGENT: "5m" }, async () => {
     const exts = await loadExtensions(EXT_DIR, EXT_CONFIG);
     for (const [name, body, headers, want] of [
-      ["create", sdk, session("headless-bare"), "5m"],
-      ["continue", bareBody(), session("headless-bare"), "5m"],
-      ["another session", bareBody(), session("headless-other"), "1h"],
+      ["create", { ...sdk, thread: { type: "create" } }, session("headless-bare"), "5m"],
+      ["continue", { ...bareBody(), thread: { type: "continue" } }, session("headless-bare"), "5m"],
+      ["another session", { ...bareBody(), thread: { type: "continue" } }, session("headless-other"), "1h"],
     ]) {
       await runOnRequest({ body, headers, meta: {} }, exts);
       assert.equal(body.system[0].cache_control.ttl, want, name);

@@ -31,6 +31,7 @@ function injectTtl(block, ttlParam, overwrite) {
 
 // A thread's continue request drops the SDK prefix from its system, so a subagent's class is remembered by agent id,
 // else derived workflow id, else session id. shortcut: capped at 1000 ids in insertion order; an evicted id's continue reads "main".
+// A main thread shares its session id with side calls, so only a thread uses it, and a create with no SDK prefix forgets it.
 const SUBAGENT_IDS = new Set();
 const MAX_SUBAGENT_IDS = 1000;
 
@@ -47,10 +48,11 @@ export default {
 
     let requestType = detectRequestType(body.system);
     const agentId = ctx.headers?.["x-claude-code-agent-id"];
-    const id = agentId || ctx.meta?._workflowAgentId?.id || resolveSessionId(ctx.headers);
+    const hasAgent = agentId || ctx.meta?._workflowAgentId;
+    const id = agentId || ctx.meta?._workflowAgentId?.id || (body.thread && resolveSessionId(ctx.headers));
+    if (!hasAgent && body.thread?.type === "create" && requestType === "main") SUBAGENT_IDS.delete(id);
     if (SUBAGENT_IDS.has(id)) requestType = "subagent";
     // Explicit 1h follows the TTL settings, not the request kind: an agent request (header, or a header-less workflow leg) that names none is a light subagent.
-    const hasAgent = agentId || ctx.meta?._workflowAgentId;
     if (hasAgent && ctx.meta?._ttlExplicit1h === false) requestType = "subagent";
     // With no agent, an explicit 1h is an SDK client's main session: only its thread create carries the SDK prefix.
     if (!hasAgent && ctx.meta?._ttlExplicit1h) requestType = "main";

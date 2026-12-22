@@ -419,3 +419,57 @@ test("ttl-management: no agent-id header and no explicit 1h (a -p first turn) ke
     }
   });
 });
+
+// --- with no agent id, the main thread shares its session id with whatever else its session sends ---
+
+const sessionCtx = (make, threadType, explicit1h = false) => {
+  const ctx = make(undefined);
+  ctx.headers = { "x-claude-code-session-id": "shared" };
+  ctx.meta._ttlExplicit1h = explicit1h;
+  if (threadType) ctx.body.thread = { type: threadType };
+  return ctx;
+};
+
+async function assertSessionTtls(steps) {
+  await withEnv({ CACHE_FIX_TTL_MAIN: undefined, CACHE_FIX_TTL_SUBAGENT: "5m" }, async (mod) => {
+    for (const [name, ctx, want] of steps) {
+      await mod.onRequest(ctx);
+      assert.deepEqual(ttlsInOrder(ctx.body), [want, want], name);
+    }
+  });
+}
+
+test("ttl-management: an interactive session (explicit 1h) stays 1h after a prefix request with no agent id", async () => {
+  await assertSessionTtls([
+    ["side call", sessionCtx(fullCtx), "5m"],
+    ["main", sessionCtx(continueCtx, "continue", true), "1h"],
+  ]);
+});
+
+test("ttl-management: a side call with no thread does not turn its session's headless main thread into a subagent", async () => {
+  await assertSessionTtls([
+    ["main create", sessionCtx(continueCtx, "create"), "1h"],
+    ["side call", sessionCtx(fullCtx), "5m"],
+    ["main continue", sessionCtx(continueCtx, "continue"), "1h"],
+  ]);
+});
+
+test("ttl-management: an agent id keeps its class on a later create without the SDK prefix", async () => {
+  const create = (make) => {
+    const ctx = make("agent-a");
+    ctx.body.thread = { type: "create" };
+    return ctx;
+  };
+  await assertSessionTtls([
+    ["prefix create", create(fullCtx), "5m"],
+    ["create without prefix", create(continueCtx), "5m"],
+  ]);
+});
+
+test("ttl-management: a create without the SDK prefix starts a main thread in a session that had a subagent thread", async () => {
+  await assertSessionTtls([
+    ["prefix create", sessionCtx(fullCtx, "create"), "5m"],
+    ["main create", sessionCtx(continueCtx, "create"), "1h"],
+    ["main continue", sessionCtx(continueCtx, "continue"), "1h"],
+  ]);
+});
