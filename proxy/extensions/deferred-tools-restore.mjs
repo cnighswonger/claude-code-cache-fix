@@ -318,6 +318,9 @@ export default {
       return;
     }
 
+    // A message-threads server already holds the block as sent; restoring it gets `messages_changed`.
+    if (ctx.headers?.["anthropic-beta"]?.includes("message-threads-")) return;
+
     // 6. Block has UNAVAILABLE marker → attempt restore.
     const snapshot = await restoreDeferredTools({ dir, key });
     if (!snapshot) {

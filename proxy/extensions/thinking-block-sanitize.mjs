@@ -288,6 +288,16 @@ export default {
     const body = ctx.body;
     if (!body || !Array.isArray(body.messages)) return;
 
+    // Under message-threads with hidden thinking, an empty signed block is the reply as the server holds it.
+    if (
+      mode !== "v2" &&
+      ctx.headers?.["anthropic-beta"]?.includes("message-threads-") &&
+      (body.thinking?.display === "omitted" || body.thinking?.display === "updates")
+    ) {
+      ctx.meta._thinkingSanitize = { thinking_blocks_dropped: 0 };
+      return;
+    }
+
     // v2 only fires when mode === "v2" AND we have a usable session id.
     let v2StripSigned = false;
     let stateKey = null;
