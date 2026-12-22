@@ -5,6 +5,10 @@
 // scratch is litter, after a red one it is the only record of what the case was
 // looking at when it died.
 //
+// The dirs go under os.tmpdir(). On POSIX, TMPDIR is the control point: set it to
+// keep a failed run's scratch where you choose (without it: TMP, TEMP, /tmp).
+// Windows ignores TMPDIR: TEMP, TMP, else "temp" under %SystemRoot% or %windir%.
+//
 // `process.on("exit")` and not `after()`, because the hook runs too early to
 // know: measured on node 24, `process.exitCode` is `undefined` inside a
 // file-level `after()` on a file that HAS a failure, and `1` by exit on the same
