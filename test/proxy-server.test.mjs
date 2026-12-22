@@ -950,10 +950,7 @@ describe("/health hop reporting", () => {
     const saved = Object.fromEntries(ENV.map((k) => [k, process.env[k]]));
     const caDir = join(tmpdir(), `ccf-health-hop-${process.pid}`);
     // A hop address with nothing behind it, so the chain is guaranteed to fail.
-    const probe = net.createServer();
-    await new Promise((r) => probe.listen(0, "127.0.0.1", r));
-    const deadPort = probe.address().port;
-    await new Promise((r) => probe.close(r));
+    const deadPort = await freePort();
 
     let handle;
     try {

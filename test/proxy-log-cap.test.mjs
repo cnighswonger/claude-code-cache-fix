@@ -22,7 +22,6 @@
 // lines, which is the half worth keeping.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import net from "node:net";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { join } from "node:path";
@@ -30,6 +29,7 @@ import { tmpdir } from "node:os";
 import {
   closeSync, fstatSync, mkdtempSync, openSync, readFileSync, rmSync, statSync, writeFileSync,
 } from "node:fs";
+import { freePort } from "./proc-helpers.mjs";
 
 const serverPath = join(fileURLToPath(new URL(".", import.meta.url)), "..", "proxy", "server.mjs");
 
@@ -81,10 +81,7 @@ describe("log cap", () => {
     let proc = null;
     try {
       writeFileSync(errPath, "z".repeat(5_000_000));
-      const port = await new Promise((r) => {
-        const srv = net.createServer();
-        srv.listen(0, "127.0.0.1", () => { const p = srv.address().port; srv.close(() => r(p)); });
-      });
+      const port = await freePort();
       const env = { ...process.env, CACHE_FIX_PROXY_PORT: String(port),
                     CACHE_FIX_FORWARD_PROXY: "on", CACHE_FIX_SELF_HEAL: "off" };
       for (const k of ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",

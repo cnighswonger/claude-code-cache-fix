@@ -1,4 +1,3 @@
-import { createServer } from "node:net";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, writeFile, rm, readdir, mkdir } from "node:fs/promises";
@@ -25,6 +24,7 @@ import {
   install,
   TEMPLATE_DIR,
 } from "../bin/install-service.mjs";
+import { freePort } from "./proc-helpers.mjs";
 
 const execFileP = promisify(execFile);
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -814,18 +814,11 @@ test("dispatch back-compat: --proxy-port + claude-arg passes through to wrapper 
   // hardcoded one fails whenever anything else on the machine already holds
   // it — observed with a local QGIS MCP server owning 9876, which turned this
   // into a red suite on an unrelated change. `--proxy-port 0` is not usable
-  // here because the assertion needs the number it passed in, so take a free
-  // port from the OS and use that. There is a small TOCTOU window between
-  // closing the probe socket and the wrapper binding; it is far narrower than
-  // a fixed port's collision surface.
-  const port = await new Promise((resolve, reject) => {
-    const s = createServer();
-    s.on("error", reject);
-    s.listen(0, "127.0.0.1", () => {
-      const { port: p } = s.address();
-      s.close(() => resolve(p));
-    });
-  });
+  // here because the assertion needs the number it passed in, so draw a free
+  // one. There is a small TOCTOU window between closing the probe socket and
+  // the wrapper binding; it is far narrower than a fixed port's collision
+  // surface.
+  const port = await freePort();
   try {
     const { stdout } = await execFileP(
       process.execPath,
