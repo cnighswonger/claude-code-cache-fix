@@ -15,8 +15,14 @@ const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", 
 
 // successorServing() reads an lsof that timed out as "no", so at the 2s default
 // a busy host passes a "must be false" unasked and fails a "must be true".
-// proxy/server.mjs reads this once, at its first import.
+// proxy/server.mjs reads this once, at its first import, so that import is made
+// here and the variable put back: a launcher that inherits it can sit on a slow
+// lsof for longer than a case waits for it to bind.
+const probeTimeout = process.env.CACHE_FIX_PROBE_TIMEOUT_MS;
 process.env.CACHE_FIX_PROBE_TIMEOUT_MS = "30000";
+await import("../proxy/server.mjs");
+if (probeTimeout === undefined) delete process.env.CACHE_FIX_PROBE_TIMEOUT_MS;
+else process.env.CACHE_FIX_PROBE_TIMEOUT_MS = probeTimeout;
 
 // Its own file, and that is the point rather than tidiness. This case samples a
 // live port while a holder is replaced, so it is sensitive to how much else is
@@ -743,6 +749,11 @@ describe("holder handover (SIGUSR2)", () => {
       await new Promise((r) => hop.close(r));
     }
   });
+  // A stand-in's start has no deadline of its own on a busy host.
+  const upOrExit = (child) => new Promise((res, rej) => {
+    child.stdout.once("data", res);
+    child.once("exit", (code, sig) => rej(new Error(`stand-in listener exited ${code ?? sig} before it was up`)));
+  });
   it("does not mistake a neighbour on the port for a successor", async () => {
     const { successorServing } = await import("../proxy/server.mjs");
 
@@ -766,10 +777,7 @@ describe("holder handover (SIGUSR2)", () => {
       ["-e", `require("net").createServer().listen(${port},"127.0.0.1",()=>console.log("up"))`],
       { stdio: ["ignore", "pipe", "pipe"] });
     try {
-      await new Promise((res, rej) => {
-        child.stdout.on("data", (d) => String(d).includes("up") && res());
-        setTimeout(() => rej(new Error("stand-in listener never came up")), 10_000);
-      });
+      await upOrExit(child);
       // PREMISE: it really is holding the port, or both assertions below pass
       // against an empty process table and prove nothing.
       assert.ok(listeners(port).length === 0,
@@ -820,11 +828,6 @@ describe("holder handover (SIGUSR2)", () => {
       }
       return yes;
     };
-    // A stand-in's start has no deadline of its own on a busy host.
-    const upOrExit = (child) => new Promise((res, rej) => {
-      child.stdout.once("data", res);
-      child.once("exit", (code, sig) => rej(new Error(`stand-in listener exited ${code ?? sig} before it was up`)));
-    });
     const srv = net.createServer(() => {});
     const port = await freePort();
     await new Promise((r) => srv.listen(port, "127.0.0.1", r));
