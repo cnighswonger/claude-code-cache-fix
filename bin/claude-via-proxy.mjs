@@ -168,11 +168,8 @@ class HolderSocket extends EventEmitter {
         // signalled here, only a gap-relay that is not ours. AFTER `listening`:
         // the scan shells out, and connections that arrive meanwhile queue with
         // nobody accepting, on every deploy, including the ones that find nothing.
-        const own = this._standby?.pid;
         queueMicrotask(() => this.emit("listening"));
-        setImmediate(() => {
-          for (const p of relaysOn(this._port, own)) { try { process.kill(p, "SIGHUP"); } catch { } }
-        });
+        setImmediate(() => this.retireRelays());
         return this;
       }
       try { adopted.close(); } catch { }
@@ -265,6 +262,25 @@ class HolderSocket extends EventEmitter {
     queueMicrotask(() => this.emit("listening"));
     return this;
   }
+  // Repeated until one scan completes: a probe that could not look answers
+  // nothing, and the dead holder's standby would stay on the socket for good.
+  // The pause doubles, because each hung probe blocks this process.
+  retireRelays(pause = 1_000, warned = false) {
+    // RELEASED: a successor may have placed ITS standby on this socket, so look
+    // again only once openStandby() has put us back in service.
+    if (!this._released) {
+      // Our own relays as they are NOW: both are replaced while we serve.
+      const { relays, failed } = relaysOn(this._port, [this._standby?.pid, this._gap?.pid]);
+      for (const p of relays) { try { process.kill(p, "SIGHUP"); } catch { } }
+      if (!failed) return;
+      const absent = failed.code === "ENOENT";
+      if (!warned) warn(`[cache-fix] ${this._port}: could not look for a dead holder's standby ` +
+                        `(${failed.code || `exit ${failed.status}`}), ${absent ? "giving up" : "trying again"}\n`);
+      if (absent) return;
+      warned = true;
+    }
+    setTimeout(() => this.retireRelays(Math.min(pause * 2, 30_000), warned), pause).unref();
+  }
   // A SECOND handle on the same port, listening, alive only while no child is.
   //
   // The holder's own handle must never listen: `uv_listen()` installs libuv's
@@ -355,6 +371,7 @@ class HolderSocket extends EventEmitter {
   // lineage dies, and two acceptors on one descriptor is the failure the gap
   // already taught us (60 of 125 reset).
   openStandby() {
+    this._released = false;
     if (this._standby || !this._handle) return;
     const fd = this._handle.fd;
     if (typeof fd !== "number" || fd < 0) return;
@@ -412,6 +429,7 @@ class HolderSocket extends EventEmitter {
   // a standby still holding this socket keeps it listening — so the claimant's
   // listen fails, it asks us to release again, and neither side ever wins.
   closeStandby() {
+    this._released = true;
     if (!this._standby) return;
     try { this._standby.kill("SIGKILL"); } catch { }
     this._standby = null;
@@ -656,15 +674,21 @@ function holderPidOn(port) {
 // holding an adopted socket is in lsof's answer, this one included. The relay is
 // matched as its SCRIPT path, not the word: "gap-relay" anywhere in a command
 // line is also an install path that merely contains it.
+//
+// `failed` is set when the scan could not look. This process is itself in a
+// completed lsof, so any lsof throw is that; `ps` exiting 1 is a pid gone.
 function relaysOn(port, except) {
   let out = "";
   try {
     out = probe("lsof", ["-nP", "-t", `-iTCP@${lsofAddr()}:${port}`, "-sTCP:LISTEN"]);
-  } catch { return []; }
-  return out.trim().split("\n").map(Number).filter((p) => {
-    if (!Number.isInteger(p) || p <= 1 || p === except || p === process.pid) return false;
-    try { return /\/bin\/gap-relay\.mjs(?:\s|$)/.test(probe("ps", ["-p", String(p), "-o", "command="])); } catch { return false; }
+  } catch (e) { return { relays: [], failed: e }; }
+  let failed;
+  const relays = out.trim().split("\n").map(Number).filter((p) => {
+    if (!Number.isInteger(p) || p <= 1 || except.includes(p) || p === process.pid) return false;
+    try { return /\/bin\/gap-relay\.mjs(?:\s|$)/.test(probe("ps", ["-p", String(p), "-o", "command="])); }
+    catch (e) { if (e.status !== 1) failed = e; return false; }
   });
+  return { relays, failed };
 }
 
 // Another `run-service` that already holds this address, older than us.

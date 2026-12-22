@@ -1166,6 +1166,22 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         }).on("error", (e) => res(`ERR:${e.code}`));
       });
       let refused = 0, reset = 0, probing = false;
+      // A SICK HOST ON THE HEAL: once armed, a run-service's first lsof and first
+      // ps hang past the probe timeout. A scan that could not look must be
+      // repeated, or the dead holder's standby stays on the socket for good.
+      const fault = mkdtempSync(join(tmpdir(), "ccf-scanfault-"));
+      const real = (tool) => env.PATH.split(":").map((d) => join(d, tool)).find((p) => existsSync(p));
+      for (const tool of ["lsof", "ps"]) {
+        writeFileSync(join(fault, tool), `#!/bin/sh
+if [ -e '${fault}/armed' ] && [ ! -e '${fault}/${tool}.hung' ]; then
+  case "$('${real("ps")}' -o command= -p "$PPID")" in
+    *run-service*) : > '${fault}/${tool}.hung'; exec sleep 30 ;;
+  esac
+fi
+exec '${real(tool)}' "$@"
+`, { mode: 0o755 });
+      }
+      env.PATH = `${fault}:${env.PATH}`;
       const first = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       try {
         const up = Date.now() + 15_000;
@@ -1174,6 +1190,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         assert.equal(JSON.parse(body).status, "ok", "the holder never came up");
 
         // SIGKILL, the shape a supervisor cannot catch: OOM, container stop, kill -9.
+        writeFileSync(join(fault, "armed"), "");
         first.kill("SIGKILL");
         // A 5 ms CONNECT PROBE ACROSS THE WHOLE HEAL. Measured, 4 runs: refused
         // 27/27/106/107, because the new holder could not bind beside the orphan
@@ -1222,6 +1239,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
           "released the socket and rebound it instead of adopting the orphan's");
         assert.deepEqual(now, { holders: 1, proxies: 1, relays: 1 },
           "the healed lineage did not settle on one holder, one proxy and one standby");
+        assert.deepEqual(["lsof", "ps"].filter((t) => existsSync(join(fault, `${t}.hung`))), ["lsof", "ps"],
+          "the probe faults never fired, so this run did not exercise a failed scan");
 
         // SERVED IS NOT SUPERVISED, and only the second one survives the NEXT
         // kill. The orphaned proxy keeps the port by itself, so a health probe
@@ -1256,6 +1275,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       } finally {
         probing = false;
         try { first.kill("SIGKILL"); } catch {}
+        rmSync(fault, { recursive: true, force: true });
         // Reap the HEALED holder, the one this test asked to be born.
         //
         // NOT by `pkill -f CACHE_FIX_PROXY_PORT=<port>`: that pattern matches
