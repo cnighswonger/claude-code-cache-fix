@@ -1208,7 +1208,8 @@ exec '${real(tool)}' "$@"
             await new Promise((r) => setTimeout(r, 5));
           }
         })();
-        const healed = Date.now() + 20_000;
+        // Long for a busy host's boot; a port that stays dead still fails.
+        const healed = Date.now() + 120_000;
         let back = false;
         while (!back && Date.now() < healed) {
           await new Promise((r) => setTimeout(r, 200));

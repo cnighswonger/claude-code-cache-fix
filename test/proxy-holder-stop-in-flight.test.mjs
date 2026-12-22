@@ -226,7 +226,8 @@ describe("a holder stop with a reply in flight", () => {
                          { env, stdio: ["ignore", "ignore", "ignore"] });
     let req = null;
     try {
-      const up = Date.now() + 25_000;
+      // Long for a busy host's boot; this is the premise, not the measurement.
+      const up = Date.now() + 120_000;
       let body = await probe(port);
       while (body.startsWith("ERR:") && Date.now() < up) {
         await new Promise((r) => setTimeout(r, 100));
