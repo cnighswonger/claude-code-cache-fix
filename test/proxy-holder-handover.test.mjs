@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
+import { DEAD_HOP, OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
@@ -565,7 +565,7 @@ describe("holder handover (SIGUSR2)", () => {
                      "CACHE_FIX_HOLD_PORT", "CACHE_FIX_WATCH_DEPLOY_MS",
                      "CACHE_FIX_FALLBACK_PROXIES"]) delete env[k];
     // A port nobody listens on, which is what a stopped privoxy leaves behind.
-    if (deadHop) env.CACHE_FIX_FALLBACK_PROXIES = `http://127.0.0.1:${await freePort()}`;
+    if (deadHop) env.CACHE_FIX_FALLBACK_PROXIES = DEAD_HOP;
     // STDERR KEPT. The launcher writes "standby relay gone (…)" precisely for
     // this case, and discarding it made "the standby never spawned" and "the
     // standby never armed" produce the same message — one flake here was

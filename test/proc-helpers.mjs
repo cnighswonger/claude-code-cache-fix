@@ -11,6 +11,7 @@
 
 import { execFileSync } from "node:child_process";
 import { readdirSync, readFileSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 
 // NEVER SIGNAL A PID WE KNOW ONLY BY PORT. freePort() binds 0, reads the number
@@ -124,3 +125,35 @@ export const HOP_ENV = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"
 // file's readiness assertion times out on the CPU and ports they hold. See
 // ours() for the mechanism and the two markers it reads.
 export const onPort = (port) => [...new Set([...listeners(port), ...ours(port)])];
+
+// A HOP THAT STAYS DEAD. A freePort() number is only free until the next asker,
+// and a neighbouring file asks constantly, so a case that walks a chain for 2.5 s
+// can find a listener on the address it meant as unreachable. Port 1 is not a
+// number a neighbour can ask for: freePort() and every other bind to 0 draw from
+// the ephemeral range (32768 up on Linux, 49152 on macOS and Windows), and
+// nothing in this suite binds a fixed low port. Nothing listens
+// there either, so a probe is refused at once (5 ms measured), as a closed
+// ephemeral port was. (Measured: a case whose dead hop was bound hung where an
+// unoccupied one finishes in about four seconds.)
+export const DEAD_HOP = "http://127.0.0.1:1";
+
+// A local upstream (418, "teapot") that records into `trace` only a request whose
+// URL carries `mark`. Counting every accepted connection read a stranger's
+// connect to its ephemeral port as the proxy's dial; only the case's own
+// request carries the marker.
+export const upstreamFixture = (mark, trace) => http.createServer((q, r) => {
+  if (q.url?.includes(mark)) trace.push("UPSTREAM");
+  r.writeHead(418); r.end("teapot");
+});
+
+// Where a direct dial lands. Logs "DIRECT" into every `logs` array only for a
+// connection whose first bytes start with `mark`, which the case's own client
+// sends behind its CONNECT and the proxy writes into the tunnel it dials: a
+// stranger connecting to its ephemeral port is not the proxy dialling out.
+export const directFixture = (mark, ...logs) => net.createServer((sock) => {
+  sock.on("error", () => {});
+  sock.once("data", (d) => {
+    if (String(d).startsWith(mark)) for (const log of logs) log.push("DIRECT");
+    sock.destroy();
+  });
+});
