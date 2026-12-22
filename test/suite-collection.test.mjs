@@ -737,9 +737,8 @@ test("gap-relay keeps the socket on an error that left it listening", () => {
 //
 // Four files here ask `lsof` who is LISTENING on a port and then signal the
 // answer — SIGHUP in six places, SIGKILL in one. The port came from a freePort()
-// that binds 0, reads the number and CLOSES, so it is unowned from that instant
-// and the OS hands it out again: measured, two processes each taking 3000
-// ephemeral ports collided on 855 of ~2400 distinct ones. node:test runs FILES
+// that binds a number and CLOSES it, so it is unowned from that instant and
+// another process can take it. node:test runs FILES
 // concurrently in their own processes and several of them listen IN-PROCESS, so
 // the answer can be another runner's own pid — measured, `lsof -t` returned it
 // and the kill line landed, `victim exited code=null signal=SIGHUP`. The victim

@@ -9,9 +9,20 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
+import { OURS, cmdOf, freePort as takePort, listeners, onPort, probeHealth as probe, waitForHolder } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
+
+// successorServing() reads an lsof that timed out as "no", so at the 2s default
+// a busy host passes a "must be false" unasked and fails a "must be true".
+// proxy/server.mjs reads this once, at its first import, so that import is made
+// here and the variable put back: a launcher that inherits it can sit on a slow
+// lsof for longer than a case waits for it to bind.
+const probeTimeout = process.env.CACHE_FIX_PROBE_TIMEOUT_MS;
+process.env.CACHE_FIX_PROBE_TIMEOUT_MS = "30000";
+await import("../proxy/server.mjs");
+if (probeTimeout === undefined) delete process.env.CACHE_FIX_PROBE_TIMEOUT_MS;
+else process.env.CACHE_FIX_PROBE_TIMEOUT_MS = probeTimeout;
 
 // Its own file, and that is the point rather than tidiness. This case samples a
 // live port while a holder is replaced, so it is sensitive to how much else is
@@ -31,19 +42,6 @@ async function freePort() {
   usedPorts.push(p);
   return p;
 }
-
-const probe = (port) => new Promise((res) => {
-  const r = http.get({ host: "127.0.0.1", port, path: "/health", agent: false, timeout: 8_000 },
-                     // THE STATUS, not merely a reply. A standby relay carrying
-                     // this address answers 503 on purpose, and a fixture that
-                     // took any response for "the proxy is up" started measuring
-                     // 1.3s before one existed.
-                     (s) => { s.resume(); s.on("end", () => res(s.statusCode === 200 ? "ok" : `ERR:${s.statusCode}`)); });
-  r.on("error", (e) => res(`ERR:${e.code}`));
-  // The timeout must RESOLVE, not merely fire: an unhandled one leaves the
-  // request hanging and the sampler stalls on it forever.
-  r.on("timeout", () => { r.destroy(); res("ERR:ETIMEDOUT"); });
-});
 
 // SIGHUP and SIGUSR2 are a pair, and the difference is who ends up holding the
 // address. SIGHUP says LET GO, which leaves the port unowned until somebody
@@ -117,9 +115,7 @@ describe("holder handover (SIGUSR2)", () => {
     const holder = spawn(process.execPath, [launcherPath, "run-service"],
                          { env, stdio: ["ignore", "pipe", "pipe"] });
     try {
-      const up = Date.now() + 25_000;
-      let body = await probe(port);
-      while (body.startsWith("ERR:") && Date.now() < up) body = await probe(port);
+      const body = await waitForHolder(port);
       assert.equal(body, "ok", "the holder never came up, so nothing was measured");
 
       const before = new Set(listeners(port));
@@ -231,9 +227,7 @@ describe("holder handover (SIGUSR2)", () => {
       return false;
     });
     try {
-      const up = Date.now() + 25_000;
-      let body = await probe(port);
-      while (body.startsWith("ERR:") && Date.now() < up) body = await probe(port);
+      const body = await waitForHolder(port);
       assert.equal(body, "ok", "the holder never came up, so nothing was measured");
 
       // Force a HANDOVER, so the process on the port carries FROM_HANDOVER: the
@@ -293,9 +287,7 @@ describe("holder handover (SIGUSR2)", () => {
     const holder = spawn(process.execPath, [launcherPath, "run-service"],
                          { env, stdio: ["ignore", "pipe", "pipe"] });
     try {
-      const up = Date.now() + 25_000;
-      let body = await probe(port);
-      while (body.startsWith("ERR:") && Date.now() < up) body = await probe(port);
+      const body = await waitForHolder(port);
       assert.equal(body, "ok", "the holder never came up, so nothing was measured");
 
       // RETRIED TO 200. A restart can put the relay in front between the probe
@@ -413,9 +405,7 @@ describe("holder handover (SIGUSR2)", () => {
     const holder = spawn(process.execPath, [launcherPath, "run-service"],
                          { env, stdio: ["ignore", "pipe", "pipe"] });
     try {
-      const up = Date.now() + 25_000;
-      let body = await probe(port);
-      while (body.startsWith("ERR:") && Date.now() < up) body = await probe(port);
+      const body = await waitForHolder(port);
       assert.equal(body, "ok", "the holder never came up, so nothing was measured");
 
       // ARM the self-heal first: kill the holder, so the child's marker no
@@ -591,10 +581,9 @@ describe("holder handover (SIGUSR2)", () => {
       req.end();
     });
     try {
-      const up = Date.now() + 25_000;
-      let body = await probe(port);
-      while (body.startsWith("ERR:") && Date.now() < up) body = await probe(port);
-      assert.equal(body, "ok", "the holder never came up, so nothing was measured");
+      const body = await waitForHolder(port, { child: holder });
+      assert.equal(body, "ok",
+        `the holder never came up, so nothing was measured. Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
       assert.equal(await carries(), "pong", "premise: the live proxy must carry a CONNECT");
 
       // Kill the supervisor AND the proxy, and nothing else. Killing the standby
@@ -613,7 +602,10 @@ describe("holder handover (SIGUSR2)", () => {
       // The standby polls before it arms, so give it the window it asks for.
       const by = Date.now() + 15_000;
       let got = await carries();
-      while (got !== "pong" && Date.now() < by) got = await carries();
+      while (got !== "pong" && Date.now() < by) {
+        await new Promise((r) => setTimeout(r, 100));
+        got = await carries();
+      }
       assert.equal(got, "pong",
         "with the holder and the proxy both dead the address stopped carrying — a live " +
         `session whose HTTPS_PROXY points here has nowhere else to go. Launcher stderr: ` +
@@ -690,9 +682,7 @@ describe("holder handover (SIGUSR2)", () => {
       c.on("error", (e) => { clearTimeout(t); done(`ERR:${e.code}`); });
     });
     try {
-      const up = Date.now() + 25_000;
-      let body = await probe(port);
-      while (body.startsWith("ERR:") && Date.now() < up) body = await probe(port);
+      const body = await waitForHolder(port);
       assert.equal(body, "ok", "the holder never came up, so nothing was measured");
 
       // The proxy's own answer first: same field, same stripping, different
@@ -759,6 +749,11 @@ describe("holder handover (SIGUSR2)", () => {
       await new Promise((r) => hop.close(r));
     }
   });
+  // A stand-in's start has no deadline of its own on a busy host.
+  const upOrExit = (child) => new Promise((res, rej) => {
+    child.stdout.once("data", res);
+    child.once("exit", (code, sig) => rej(new Error(`stand-in listener exited ${code ?? sig} before it was up`)));
+  });
   it("does not mistake a neighbour on the port for a successor", async () => {
     const { successorServing } = await import("../proxy/server.mjs");
 
@@ -782,10 +777,7 @@ describe("holder handover (SIGUSR2)", () => {
       ["-e", `require("net").createServer().listen(${port},"127.0.0.1",()=>console.log("up"))`],
       { stdio: ["ignore", "pipe", "pipe"] });
     try {
-      await new Promise((res, rej) => {
-        child.stdout.on("data", (d) => String(d).includes("up") && res());
-        setTimeout(() => rej(new Error("stand-in listener never came up")), 10_000);
-      });
+      await upOrExit(child);
       // PREMISE: it really is holding the port, or both assertions below pass
       // against an empty process table and prove nothing.
       assert.ok(listeners(port).length === 0,
@@ -795,11 +787,11 @@ describe("holder handover (SIGUSR2)", () => {
       // suite-collection's own guard forbids — and it is right: the question is
       // "is something serving this address", and connect() answers it directly
       // instead of through an instrument that is blind in another namespace.
+      // No timer: a connect ends in one of these two, however busy the host is.
       const reachable = await new Promise((res) => {
         const q = net.connect(port, "127.0.0.1");
         q.on("connect", () => { q.destroy(); res(true); });
         q.on("error", () => res(false));
-        setTimeout(() => { q.destroy(); res(false); }, 2_000);
       });
       assert.ok(reachable, `premise: the stand-in is not accepting on ${port}`);
 
@@ -825,6 +817,17 @@ describe("holder handover (SIGUSR2)", () => {
     if (typeof successorServing !== "function") {
       assert.fail("successorServing is no longer exported — this case cannot ask its question");
     }
+    // For a "must be true": any one probe can fail, so ask again. One that never
+    // says yes still ends false.
+    const recognised = async (port) => {
+      const until = Date.now() + 60_000;
+      let yes = successorServing(port);
+      while (!yes && Date.now() < until) {
+        await new Promise((r) => setTimeout(r, 100));
+        yes = successorServing(port);
+      }
+      return yes;
+    };
     const srv = net.createServer(() => {});
     const port = await freePort();
     await new Promise((r) => srv.listen(port, "127.0.0.1", r));
@@ -845,14 +848,15 @@ describe("holder handover (SIGUSR2)", () => {
     const p2 = Number(env.CACHE_FIX_PROXY_PORT);
     const holder = spawn(process.execPath, [launcherPath, "run-service"],
                          { env, stdio: ["ignore", "pipe", "pipe"] });
+    let err = "";
+    holder.stderr.on("data", (d) => { err += d; });
     try {
-      const up = Date.now() + 25_000;
-      let body = await probe(p2);
-      while (body.startsWith("ERR:") && Date.now() < up) body = await probe(p2);
-      assert.equal(body, "ok", "the holder never came up, so nothing was measured");
+      const body = await waitForHolder(p2, { child: holder });
+      assert.equal(body, "ok",
+        `the holder never came up, so nothing was measured. Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
       // WITH /proc DISABLED, so the lsof path is what answers even here.
       process.env.CACHE_FIX_NO_PROC = "1";
-      const viaLsof = successorServing(p2);
+      const viaLsof = await recognised(p2);
       delete process.env.CACHE_FIX_NO_PROC;
       assert.equal(viaLsof, true,
         "a live proxy on this port was not recognised — on a machine without /proc the " +
@@ -886,12 +890,9 @@ describe("holder handover (SIGUSR2)", () => {
         `net.createServer(()=>{}).listen(${wildPort},"0.0.0.0",()=>process.stdout.write("up\\n"));\n`);
       const wild = spawn(process.execPath, [wildScript], { stdio: ["ignore", "pipe", "ignore"] });
       try {
-        await Promise.race([
-          new Promise((r) => wild.stdout.once("data", r)),
-          new Promise((_, j) => setTimeout(() => j(new Error("wildcard listener never came up")), 8_000)),
-        ]);
+        await upOrExit(wild);
         process.env.CACHE_FIX_NO_PROC = "1";
-        const seen = successorServing(wildPort);
+        const seen = await recognised(wildPort);
         delete process.env.CACHE_FIX_NO_PROC;
         assert.equal(seen, true,
           "a listener on 0.0.0.0 was invisible to the lsof branch — that branch is the " +
@@ -925,10 +926,7 @@ describe("holder handover (SIGUSR2)", () => {
         `net.createServer(()=>{}).listen(${v6Port},"::1",()=>process.stdout.write("up\\n"));\n`);
       const v6 = spawn(process.execPath, [v6Script], { stdio: ["ignore", "pipe", "ignore"] });
       try {
-        await Promise.race([
-          new Promise((r) => v6.stdout.once("data", r)),
-          new Promise((_, j) => setTimeout(() => j(new Error("IPv6 listener never came up")), 8_000)),
-        ]);
+        await upOrExit(v6);
         // The premise this case rests on: /proc/net/tcp really cannot see it.
         const hex = v6Port.toString(16).toUpperCase().padStart(4, "0");
         const inV4 = readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1)
@@ -937,7 +935,7 @@ describe("holder handover (SIGUSR2)", () => {
           "premise: an IPv6 listener must be absent from /proc/net/tcp, or this case " +
           "is not exercising the blindness it was written for");
         // /proc ENABLED — the whole point. A miss must fall through, not answer.
-        assert.equal(successorServing(v6Port), true,
+        assert.equal(await recognised(v6Port), true,
           "an IPv6 listener read as 'no successor' because /proc/net/tcp is IPv4-only " +
           "and the scan answered instead of falling through to lsof — every handover " +
           "under an IPv6 bind then burns its full 30s ceiling");
