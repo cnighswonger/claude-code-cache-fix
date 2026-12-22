@@ -9,7 +9,9 @@
 // thousands in the same window.
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { waitForHolder } from "./proc-helpers.mjs";
+import { spawn } from "node:child_process";
+import http from "node:http";
+import { freePort, waitForHolder } from "./proc-helpers.mjs";
 
 describe("waitForHolder throttles its poll", () => {
   it("does not spin: attempts stay bounded over the ceiling, and it still returns the last ERR", async () => {
@@ -24,7 +26,7 @@ describe("waitForHolder throttles its poll", () => {
       `spinning unthrottled or not polling at all`);
   });
 
-  it("defaults ceilingMs to exactly the pre-#369 budget (25s) — neither side", async () => {
+  it("defaults ceilingMs to 25s, and to 60s for a child that is still alive — neither side", async () => {
     // Mock Date.now() with a fixed step sequence: 0 at "up" computation, then
     // a boundary value at the first loop check — the loop's `Date.now() < up`
     // is strict, so pinning BOTH sides needs two runs: a first check reading
@@ -34,14 +36,14 @@ describe("waitForHolder throttles its poll", () => {
     // check, so an arbitrarily wrong default fails fast instead of hanging
     // the loop (and the case) forever.
     const origDateNow = Date.now;
-    const probeCallsAt = async (firstCheck) => {
+    const probeCallsAt = async (firstCheck, child) => {
       const times = [0, firstCheck, Infinity];
       let n = -1;
       Date.now = () => times[Math.min(++n, times.length - 1)];
       let calls = 0;
       const neverUp = async () => { calls++; return "ERR:refused"; };
       try {
-        await waitForHolder(0, { probe: neverUp });
+        await waitForHolder(0, { child, probe: neverUp });
       } finally {
         Date.now = origDateNow;
       }
@@ -53,5 +55,49 @@ describe("waitForHolder throttles its poll", () => {
     assert.equal(await probeCallsAt(24_999), 2,
       `one ms short of 25s the wait must still be polling (2 probe calls) — ` +
       `got only 1, so the default is less than 25_000`);
+    const alive = { exitCode: null, signalCode: null };
+    assert.equal(await probeCallsAt(59_999, alive), 2, "with a live child the default is less than 60_000");
+    assert.equal(await probeCallsAt(60_000, alive), 1, "with a live child the default is greater than 60_000");
+  });
+});
+
+describe("waitForHolder with the launcher it spawned", () => {
+  it("does not take a stranger's 200 for the child's own", async () => {
+    const stranger = http.createServer((q, s) => s.end("ok"));
+    await new Promise((r) => stranger.listen(0, "127.0.0.1", r));
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: "ignore" });
+    try {
+      const body = await waitForHolder(stranger.address().port, { child, ceilingMs: 300 });
+      assert.notEqual(body, "ok", "a 200 from a process that is not the child counted as the child being up");
+    } finally {
+      child.kill("SIGKILL");
+      stranger.close();
+    }
+  });
+
+  it("ends on the child's exit, trusting no later 200, with its stderr already read", async () => {
+    // The last line comes from a grandchild AFTER the child has exited, so it is
+    // readable only if the wait held on for the pipe to end.
+    const late = "setTimeout(() => process.stderr.write('cannot bind'), 500)";
+    const child = spawn(process.execPath, ["-e",
+      `require("child_process").spawn(process.execPath, ["-e", ${JSON.stringify(late)}], ` +
+      `{ stdio: ["ignore", "ignore", "inherit"] }).unref(); process.exitCode = 3;`],
+      { stdio: ["ignore", "ignore", "pipe"] });
+    let err = "";
+    child.stderr.on("data", (d) => { err += d; });
+    const body = await waitForHolder(await freePort(), { child, probe: async () => "ok" });
+    assert.match(body, /^ERR:child exited.*\b3\b/);
+    assert.equal(err, "cannot bind");
+  });
+});
+
+describe("freePort", () => {
+  it("draws from below every platform's ephemeral range", async () => {
+    for (let i = 0; i < 20; i++) {
+      const p = await freePort();
+      // Linux starts that range at 32768, macOS and Windows at 49152.
+      assert.ok(p > 1024 && p < 32_768 && p !== 9801,
+        `${p} is a number the kernel may hand to a neighbour's listen(0), or the proxy's default`);
+    }
   });
 });

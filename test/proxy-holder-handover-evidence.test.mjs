@@ -24,6 +24,8 @@ describe("diagnostic evidence when a holder never comes up", () => {
       ["--test", "--test-reporter", "tap",
        "--test-name-pattern", "no hop is configured", testFile],
       { env, encoding: "utf8", timeout: 90_000 });
+    // A run cut short has no output to match, and r.stdout can be null.
+    assert.ifError(r.error);
     const out = r.stdout + r.stderr;
     assert.match(out, /the holder never came up[^\n]*\[cache-fix\] cannot bind/, out);
   });

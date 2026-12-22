@@ -10,13 +10,15 @@
 // and an arrow function in a fourth, and freePort had three different shapes.
 
 import { execFileSync } from "node:child_process";
+import { randomInt } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
+import { finished } from "node:stream/promises";
 
-// NEVER SIGNAL A PID WE KNOW ONLY BY PORT. freePort() binds 0, reads the number
-// and CLOSES, so the OS can hand it to a NEIGHBOURING TEST FILE — node:test runs
-// files concurrently and several of them listen in-process. Every caller signals
+// NEVER SIGNAL A PID WE KNOW ONLY BY PORT. freePort() binds a number and CLOSES
+// it, so a NEIGHBOURING TEST FILE can draw the same one — node:test runs files
+// concurrently and several of them listen in-process. Every caller signals
 // or counts what listeners() returns, so an unfiltered answer kills another
 // runner: measured, and it is CI run 32087202771.
 //
@@ -71,7 +73,7 @@ export function listeners(port) {
 //   proxy/server.mjs      CACHE_FIX_HELD_PORT=<port>, PROXY_PORT=0
 //
 // Still filtered by OURS, for the same reason listeners() is: a port number is
-// not ownership, and freePort() hands the same number to neighbouring files.
+// not ownership, and freePort() can hand a neighbouring file the same number.
 export function ours(port) {
   const want = new RegExp(`CACHE_FIX_(?:HELD|PROXY)_PORT=${Number(port)}(?:\\s|$)`);
   const out = [];
@@ -99,12 +101,25 @@ export function ours(port) {
 
 // A port nobody is listening on RIGHT NOW. It is released before the caller
 // uses it — see the OURS note above for what that costs and how it is bounded.
+//
+// Drawn from BELOW the ephemeral range (Linux starts it at 32768, macOS and
+// Windows at 49152), never listen(0): on Linux every listen(0) draws from the
+// same ~7,000 numbers, so a released one was often a neighbour's next one, and
+// its healthy proxy then answered for a launcher that had never come up. The
+// floor keeps clear of the proxy's default 9801.
 export async function freePort() {
-  const s = net.createServer();
-  await new Promise((r) => s.listen(0, "127.0.0.1", r));
-  const p = s.address().port;
-  await new Promise((r) => s.close(r));
-  return p;
+  for (let i = 0; i < 50; i++) {
+    const p = randomInt(10_000, 32_768);
+    const s = net.createServer();
+    const free = await new Promise((r) => {
+      s.once("error", () => r(false));
+      s.listen(p, "127.0.0.1", () => r(true));
+    });
+    if (!free) continue;
+    await new Promise((r) => s.close(r));
+    return p;
+  }
+  throw new Error("freePort: 50 draws and not one could be bound");
 }
 
 // EVERY variable that can give a child an outbound hop, in one list because six
@@ -144,12 +159,26 @@ export const probeHealth = (port) => new Promise((res) => {
 // against a closed port for the whole ceiling instead of giving the holder
 // time to bind. 100ms matches the throttle already used by the sibling wait
 // in proxy-holder-handover.test.mjs.
-export async function waitForHolder(port, { ceilingMs = 25_000, probe = probeHealth } = {}) {
+//
+// Pass the launcher as `child` and "ok" means THAT process is on the port: a
+// 200 alone says only that somebody is. Its exit ends the wait, and while it
+// lives the ceiling is longer, so a slow host is not a red.
+export async function waitForHolder(port, { child, ceilingMs = child ? 60_000 : 25_000, probe = probeHealth } = {}) {
+  const exited = () => child && (child.exitCode ?? child.signalCode) !== null;
+  const look = async () => {
+    const body = await probe(port);
+    return body === "ok" && child && !listeners(port).includes(String(child.pid))
+      ? "ERR:answered by another process" : body;
+  };
   const up = Date.now() + ceilingMs;
-  let body = await probe(port);
-  while (body.startsWith("ERR:") && Date.now() < up) {
+  let body = await look();
+  while (body.startsWith("ERR:") && !exited() && Date.now() < up) {
     await new Promise((r) => setTimeout(r, 100));
-    body = await probe(port);
+    body = await look();
   }
-  return body;
+  if (!exited()) return body;
+  // So the caller's message has the last words. Bounded, because a surviving
+  // grandchild can hold the pipe open.
+  if (child.stderr) await finished(child.stderr, { signal: AbortSignal.timeout(5_000) }).catch(() => {});
+  return `ERR:child exited ${child.exitCode ?? child.signalCode}`;
 }

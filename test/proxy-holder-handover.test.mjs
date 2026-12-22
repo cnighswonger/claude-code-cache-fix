@@ -570,7 +570,7 @@ describe("holder handover (SIGUSR2)", () => {
       req.end();
     });
     try {
-      const body = await waitForHolder(port);
+      const body = await waitForHolder(port, { child: holder });
       assert.equal(body, "ok",
         `the holder never came up, so nothing was measured. Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
       assert.equal(await carries(), "pong", "premise: the live proxy must carry a CONNECT");
@@ -824,9 +824,12 @@ describe("holder handover (SIGUSR2)", () => {
     const p2 = Number(env.CACHE_FIX_PROXY_PORT);
     const holder = spawn(process.execPath, [launcherPath, "run-service"],
                          { env, stdio: ["ignore", "pipe", "pipe"] });
+    let err = "";
+    holder.stderr.on("data", (d) => { err += d; });
     try {
-      const body = await waitForHolder(p2);
-      assert.equal(body, "ok", "the holder never came up, so nothing was measured");
+      const body = await waitForHolder(p2, { child: holder });
+      assert.equal(body, "ok",
+        `the holder never came up, so nothing was measured. Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
       // WITH /proc DISABLED, so the lsof path is what answers even here.
       process.env.CACHE_FIX_NO_PROC = "1";
       const viaLsof = successorServing(p2);
