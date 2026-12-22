@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { OURS, armLineage, cmdOf, freePort as takePort, listeners, onPort, reapStamped } from "./proc-helpers.mjs";
+import { OURS, armLineage, cmdOf, freePort as takePort, listeners, reapStamped, sweepTargets } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 // EVENT #348. See proc-helpers.mjs's armLineage()/reapStamped() and
@@ -101,10 +101,8 @@ describe("holder handover (SIGUSR2)", () => {
   after(async () => {
     for (let i = 0; i < 6; i++) {
       let any = false;
-      for (const port of usedPorts) {
-        for (const q of onPort(port)) {
-          try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
-        }
+      for (const q of sweepTargets(usedPorts)) {
+        try { process.kill(Number(q), "SIGHUP"); any = true; } catch { }
       }
       if (!any && i) break;
       await new Promise((r) => setTimeout(r, 700));
@@ -168,7 +166,7 @@ describe("holder handover (SIGUSR2)", () => {
       assert.equal(relays.length, 1,
         `${relays.length} standby relays hold the port after a handover; one is the contract, ` +
         `two both arm when the lineage dies and take turns dropping connections`);
-      for (const p of listeners(port).filter((q) => /\brun-service\b|server\.mjs/.test(cmdOf(q)))) {
+      for (const p of sweepTargets([port]).filter((q) => /\brun-service\b|server\.mjs/.test(cmdOf(q)))) {
         try { process.kill(Number(p), "SIGKILL"); } catch { }
       }
       const by = Date.now() + 15_000;
@@ -190,7 +188,7 @@ describe("holder handover (SIGUSR2)", () => {
       // that guard is what makes the handover free — so it has to be reaped by
       // the address it holds. SIGHUP, never SIGTERM: SIGTERM means "hand on".
       for (let i = 0; i < 5; i++) {
-        const held = listeners(port);
+        const held = sweepTargets([port]);
         if (!held.length) break;
         for (const p of held) {
           const pid = Number(p);
@@ -266,7 +264,7 @@ describe("holder handover (SIGUSR2)", () => {
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
       for (let i = 0; i < 6; i++) {
-        const held = listeners(port);
+        const held = sweepTargets([port]);
         if (!held.length) break;
         for (const p of held) {
           const pid = Number(p);
@@ -375,7 +373,7 @@ describe("holder handover (SIGUSR2)", () => {
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
       for (let i = 0; i < 5; i++) {
-        const held = listeners(port);
+        const held = sweepTargets([port]);
         if (!held.length) break;
         for (const p of held) {
           const pid = Number(p);
@@ -510,14 +508,14 @@ describe("holder handover (SIGUSR2)", () => {
       // AND THE ADDRESS STILL RETIRES. That is the other half of the same harm:
       // a standby that ignored the release word would make every stray port
       // permanent by a different route.
-      for (const p of listeners(port)) { try { process.kill(Number(p), "SIGHUP"); } catch { } }
+      for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGHUP"); } catch { } }
       await new Promise((r) => setTimeout(r, 1_500));
       assert.deepEqual(listeners(port), [],
         "the address survived SIGHUP, so a released port cannot be retired at all");
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
       for (let i = 0; i < 5; i++) {
-        const held = listeners(port);
+        const held = sweepTargets([port]);
         if (!held.length) break;
         for (const p of held) {
           const pid = Number(p);
@@ -604,7 +602,7 @@ describe("holder handover (SIGUSR2)", () => {
       // Kill the supervisor AND the proxy, and nothing else. Killing the standby
       // too would be killing the only thing that can survive this, which is not
       // the case under test.
-      const doomed = listeners(port).filter((p) => /\brun-service\b|server\.mjs/.test(cmdOf(p)));
+      const doomed = sweepTargets([port]).filter((p) => /\brun-service\b|server\.mjs/.test(cmdOf(p)));
       assert.equal(doomed.length, 2,
         `premise: a holder and a child must both be on the port, found ${doomed.length}`);
       // AND THE THING THAT HAS TO SURVIVE THEM IS ALREADY THERE. Without this
@@ -624,9 +622,9 @@ describe("holder handover (SIGUSR2)", () => {
         JSON.stringify(err.slice(-300)));
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
-      for (const p of listeners(port)) { try { process.kill(Number(p), "SIGHUP"); } catch { } }
+      for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGHUP"); } catch { } }
       await new Promise((r) => setTimeout(r, 300));
-      for (const p of listeners(port)) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
+      for (const p of sweepTargets([port])) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
       await new Promise((r) => origin.close(r));
     }
   });
@@ -757,9 +755,9 @@ describe("holder handover (SIGUSR2)", () => {
       assert.match(reply, /^HTTP\/1\.1 200 /, `the hop's answer never came back: ${reply}`);
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
-      for (const q of onPort(port)) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
+      for (const q of sweepTargets([port])) { try { process.kill(Number(q), "SIGHUP"); } catch { } }
       await new Promise((r) => setTimeout(r, 300));
-      for (const q of onPort(port)) { try { process.kill(Number(q), "SIGKILL"); } catch { } }
+      for (const q of sweepTargets([port])) { try { process.kill(Number(q), "SIGKILL"); } catch { } }
       await new Promise((r) => hop.close(r));
     }
   });
@@ -951,7 +949,7 @@ describe("holder handover (SIGUSR2)", () => {
     } finally {
       try { holder.kill("SIGTERM"); } catch { }
       for (let i = 0; i < 5; i++) {
-        const held = listeners(p2);
+        const held = sweepTargets([p2]);
         if (!held.length) break;
         for (const q of held) {
           const pid = Number(q);

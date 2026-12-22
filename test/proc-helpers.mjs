@@ -75,14 +75,18 @@ export function listeners(port) {
 //
 // Still filtered by OURS, for the same reason listeners() is: a port number is
 // not ownership, and freePort() hands the same number to neighbouring files.
-// EVERY PID WHOSE ENVIRON MATCHES `want`, filtered by OURS. Shared by ours()
-// (keyed on a registered port) and stamped() (keyed on a lineage marker) —
-// same two platforms, same two markers to read, only the regex differs.
-function byEnv(want) {
+// EVERY PID WHOSE ENVIRON MATCHES `want`, filtered by OURS, among `pids` when given.
+// Shared by ours() (keyed on a registered port), stamped() (keyed on a lineage
+// marker) and the sweep's runner tag (keyed on this runner's tag, asked of the pids
+// on a port only: a marker on most of the box's fixtures must not be asked of every
+// process, each match costs a ps) -- same two platforms, same two markers to read,
+// only the regex differs.
+export function byEnv(want, pids) {
   const out = [];
   try {
     // Linux: /proc is authoritative and needs no shell-out.
-    for (const pid of readdirSync("/proc")) {
+    const all = readdirSync("/proc");
+    for (const pid of pids ?? all) {
       if (!/^\d+$/.test(pid)) continue;
       let env = "";
       try { env = readFileSync(`/proc/${pid}/environ`, "utf8").replace(/\0/g, " "); } catch { continue; }
@@ -96,7 +100,7 @@ function byEnv(want) {
                               { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
     for (const line of rows.split("\n")) {
       const m = /^\s*(\d+)\s+(.*)$/.exec(line);
-      if (m && want.test(m[2]) && OURS.test(m[2])) out.push(m[1]);
+      if (m && (!pids || pids.includes(m[1])) && want.test(m[2]) && OURS.test(m[2])) out.push(m[1]);
     }
   } catch { /* no ps either: the caller falls back to listeners() */ }
   return out;
@@ -209,3 +213,46 @@ export const HOP_ENV = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"
 // file's readiness assertion times out on the CPU and ports they hold. See
 // ours() for the mechanism and the two markers it reads.
 export const onPort = (port) => [...new Set([...listeners(port), ...ours(port)])];
+
+// WHAT A FILE'S after() SWEEP MAY SIGNAL on the ports it registered: our own child,
+// or anything carrying this runner's lineage tag. freePort() can hand a released
+// number to a neighbouring file, whose live launcher matches OURS too, and ppid 1
+// cannot tell a leaked successor from a neighbour's orphan (init, or a subreaper,
+// adopts both). The tag is set at load, so any env that spreads process.env carries
+// it down the tree, and it ends in the runner's pid: `sweep-<pid>`, the
+// `<name>-<pid>` shape a lineage tag takes wherever else it is set.
+process.env.CACHE_FIX_TEST_LINEAGE = `sweep-${process.pid}`;
+const ppidOf = (pid) => {
+  try { return Number(execFileSync("ps", ["-o", "ppid=", "-p", String(pid)], { encoding: "utf8" }).trim()); }
+  catch { return 0; }
+};
+const lineage = new RegExp(`CACHE_FIX_TEST_LINEAGE=\\S*-${process.pid}(?:\\s|$)`);
+
+// A CASE THAT RUNS BESIDE SIBLINGS passes its caseId: the lineage is the runner's, shared
+// by every case of the file, so it cannot tell this case's launcher from a sibling's that
+// was handed a number this case freed. The caseId is set in the case's own fixtures
+// (CACHE_FIX_TEST_CASE, a variable of its own: the lineage tag is matched by name and by
+// its `-<pid>` suffix elsewhere) and must match exactly, beside the lineage. The marker
+// proves the process is this case's, so no parentage clause: a detached successor of a
+// sibling is excluded and this case's own, adopted by init, is not.
+export const sweepTargets = (ports, caseId) => {
+  const held = ports.flatMap(onPort);
+  if (caseId !== undefined) {
+    return byEnv(new RegExp(`^(?=[\\s\\S]*${lineage.source})(?=[\\s\\S]*CACHE_FIX_TEST_CASE=${caseId}(?:\\s|$))`), held);
+  }
+  const mine = new Set(byEnv(lineage, held));
+  return held.filter((pid) => mine.has(pid) || ppidOf(pid) === process.pid);
+};
+
+// THE PER-CASE CLEANUP'S TARGETS: the sweep's orphans, a pid whose parent is outside this
+// runner's lineage. A sibling case's live tree is inside it: its launcher is our child,
+// its proxy and standby sit under that launcher.
+// ponytail: a sibling's detached successor whose parent has exited is adopted by init, as
+// ours are, and still passes; the caller that runs beside siblings passes a caseId to
+// sweepTargets instead.
+export const orphanTargets = (ports) => {
+  const held = sweepTargets(ports);
+  const ppids = held.map((pid) => String(ppidOf(pid)));
+  const live = new Set([String(process.pid), ...byEnv(lineage, ppids)]);
+  return held.filter((_, i) => !live.has(ppids[i]));
+};
