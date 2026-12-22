@@ -37,9 +37,9 @@
 // CACHE_FIX_USAGE_LOG=<path> overrides the destination path only — it is NOT
 // an enable flag and never has been.
 //
-// Retention: rows older than CACHE_FIX_USAGE_LOG_RETENTION_DAYS (whole days,
-// default 30) are pruned from the file, at most once per 24 h per proxy
-// process. See pruneUsageLog.
+// Retention: off by default. With CACHE_FIX_USAGE_LOG_RETENTION_DAYS set to a
+// positive whole number, rows older than that many days are pruned from the
+// file, at most once per 24 h per proxy process. See pruneUsageLog.
 //
 // The `request_id` field (sourced from the upstream `request-id` response
 // header) is emitted by default in v4.2.0. v4.1.0 shipped it default-off
@@ -318,11 +318,12 @@ export async function writeRecord(record, path) {
 const DAY_MS = 86_400_000;
 let _lastPruneMs = 0;
 
-// Read at prune time, like logPath(). Any value that is not a positive integer
-// gives the default (same parse as CACHE_FIX_SESSION_MIRROR_RETENTION_DAYS).
+// Read at prune time, like logPath(). Only a positive whole number of days,
+// surrounding whitespace aside, turns the prune on. Anything else is null (off),
+// so a typo never deletes rows.
 export function retentionDays() {
-  const raw = parseInt(process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS, 10);
-  return Number.isFinite(raw) && raw > 0 ? raw : 30;
+  const raw = process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS?.trim();
+  return /^\d+$/.test(raw) && Number(raw) > 0 ? Number(raw) : null;
 }
 
 // The file can be GBs: stream it, never readFile it.
@@ -524,10 +525,11 @@ export default {
 
       // Not awaited: the pipeline awaits this hook, and pruning a multi-GB file
       // must not hold up the response stream.
+      const days = retentionDays();
       const nowMs = Date.now();
-      if (nowMs - _lastPruneMs >= DAY_MS) {
+      if (days && nowMs - _lastPruneMs >= DAY_MS) {
         _lastPruneMs = nowMs;
-        pruneUsageLog(logPath(), nowMs, retentionDays()).catch(() => {});
+        pruneUsageLog(logPath(), nowMs, days).catch(() => {});
       }
     } catch {
       // Fail-open: never throw to the pipeline.

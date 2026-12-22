@@ -20,6 +20,9 @@ import ext, {
   _resetDeltaStateForTest,
 } from "../proxy/extensions/usage-log.mjs";
 
+// A value in the caller's environment would turn the prune on under every test here.
+delete process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS;
+
 async function newTmp() {
   return mkdtemp(join(tmpdir(), "usage-log-test-"));
 }
@@ -1199,10 +1202,11 @@ test("retention: a fresh first row does not hide an older row behind it", async 
   });
 });
 
-test("retention: CACHE_FIX_USAGE_LOG_RETENTION_DAYS parses like the session-mirror one", async () => {
+test("retention: only a positive whole number in CACHE_FIX_USAGE_LOG_RETENTION_DAYS turns the prune on", async () => {
   const mod = await freshExt();
+  const off = [undefined, "", " ", "abc", "0", "-5", "+30", "30abc", "1.5", "1e3", "0x1e", "3 0"];
   try {
-    for (const [raw, want] of [[undefined, 30], ["abc", 30], ["0", 30], ["-5", 30], ["", 30], ["90", 90]]) {
+    for (const [raw, want] of [...off.map((v) => [v, null]), ["1", 1], ["90", 90], [" 30\n", 30]]) {
       if (raw === undefined) delete process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS;
       else process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS = raw;
       assert.equal(mod.retentionDays(), want, `raw=${raw}`);
@@ -1352,16 +1356,51 @@ test("retention: a fold-back flushes before a line would cross the bound and wri
   });
 });
 
+// One request through the extension: appends one row and, when due, starts a prune.
+async function emitRow(mod) {
+  const ctx = { meta: {}, event: mkMessageStart(), telemetry: {}, responseHeaders: mkHeaders() };
+  await mod.default.onStreamEvent(ctx);
+  ctx.event = { type: "message_delta", usage: { output_tokens: 1 } };
+  await mod.default.onStreamEvent(ctx);
+}
+
+test("retention: without a value nothing is pruned, and one set later in the same process prunes", async () => {
+  await withLog(async (mod, path) => {
+    const old = JSON.stringify({ v: 1, ts: isoAgo(Date.now(), 400) }) + "\n";
+    await writeFile(path, old);
+    const { ino } = await stat(path);
+    let before = old;
+    try {
+      for (const raw of [undefined, "", "30abc"]) {
+        if (raw !== undefined) process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS = raw;
+        await emitRow(mod);
+        await new Promise((r) => setTimeout(r, 200)); // time for a wrongly started prune
+        const text = await readFile(path, "utf8");
+        assert.ok(text.startsWith(before), `raw=${raw}: the bytes already there changed`);
+        assert.equal(text.slice(before.length).split("\n").length, 2, `raw=${raw}: one row appended`);
+        assert.equal((await stat(path)).ino, ino, `raw=${raw}: the file was renamed away`);
+        assert.deepEqual(await readdir(dirname(path)), ["usage.jsonl"], `raw=${raw}`);
+        before = text;
+      }
+      process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS = "30";
+      await emitRow(mod);
+      let text = "";
+      for (let i = 0; i < 100; i++) {
+        text = await readFile(path, "utf8").catch(() => ""); // absent between rename and fold-back
+        if (text && !text.includes(old)) break;
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.ok(text && !text.includes(old), "the 400-day-old row is pruned once a value is set");
+    } finally {
+      delete process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS;
+    }
+  });
+});
+
 test("retention: onStreamEvent prunes once per process, without awaiting it", async () => {
   await withLog(async (mod, path) => {
     const now = Date.now();
     const seed = () => writeFile(path, JSON.stringify({ v: 1, ts: isoAgo(now, 40) }) + "\n");
-    const emit = async () => {
-      const ctx = { meta: {}, event: mkMessageStart(), telemetry: {}, responseHeaders: mkHeaders() };
-      await mod.default.onStreamEvent(ctx);
-      ctx.event = { type: "message_delta", usage: { output_tokens: 1 } };
-      await mod.default.onStreamEvent(ctx);
-    };
     // Sync read: no I/O callback can run between onStreamEvent returning and this read.
     const state = () => {
       try {
@@ -1370,14 +1409,19 @@ test("retention: onStreamEvent prunes once per process, without awaiting it", as
         return "busy"; // set aside, not yet written back
       }
     };
-    await seed();
-    await emit();
-    assert.equal(state(), "old", "the prune is still pending when onStreamEvent returns");
-    for (let i = 0; i < 100 && state() !== "pruned"; i++) await new Promise((r) => setTimeout(r, 20));
-    assert.equal(state(), "pruned", "the first write triggers a prune");
-    await seed();
-    await emit();
-    await new Promise((r) => setTimeout(r, 200));
-    assert.equal(state(), "old", "a second write inside 24 h does not prune again");
+    process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS = "30";
+    try {
+      await seed();
+      await emitRow(mod);
+      assert.equal(state(), "old", "the prune is still pending when onStreamEvent returns");
+      for (let i = 0; i < 100 && state() !== "pruned"; i++) await new Promise((r) => setTimeout(r, 20));
+      assert.equal(state(), "pruned", "the first write triggers a prune");
+      await seed();
+      await emitRow(mod);
+      await new Promise((r) => setTimeout(r, 200));
+      assert.equal(state(), "old", "a second write inside 24 h does not prune again");
+    } finally {
+      delete process.env.CACHE_FIX_USAGE_LOG_RETENTION_DAYS;
+    }
   });
 });
