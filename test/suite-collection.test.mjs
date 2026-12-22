@@ -1045,7 +1045,10 @@ test("the suite derives its parallelism from the machine", () => {
     // is not asserted anywhere here, on purpose (see above), so the effect
     // there is unmeasured in both directions. Keep the change because the bound
     // is wrong on its own terms, and never because CI went green after it.
-    const BOUND = "Math.max(1, Math.floor(availableParallelism() / 2))";
+    // proxy-held-port also caps at 4; why is in its own comment.
+    const BOUND = f === "proxy-held-port.test.mjs"
+      ? "Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)))"
+      : "Math.max(1, Math.floor(availableParallelism() / 2))";
     const assigns = [...src.matchAll(/\bCONCURRENCY\b\s*=\s*([^;]*);/g)]
       .map((m) => m[1].replace(/\s+/g, " ").trim());
     assert.deepEqual(assigns, [BOUND],
