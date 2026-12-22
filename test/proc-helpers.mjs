@@ -10,7 +10,7 @@
 // and an arrow function in a fourth, and freePort had three different shapes.
 
 import { execFileSync } from "node:child_process";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, readlinkSync } from "node:fs";
 import net from "node:net";
 
 // NEVER SIGNAL A PID WE KNOW ONLY BY PORT. freePort() binds 0, reads the number
@@ -26,10 +26,18 @@ import net from "node:net";
 // binaries have.
 export const OURS = /\/(?:bin|proxy)\/[\w.-]+\.mjs\b/;
 
+// Read from /proc where there is one: a shell-out blocks the runner's event loop,
+// and on a loaded host ps and lsof blocked 116 s of one test file's 136 s.
+const PROC = existsSync("/proc/net/tcp");
+
 // The command line of a pid, or "" if it is gone. Every case has to tell a
 // holder from a proxy from a standby relay, and they are only distinguishable
 // by what they are running.
 export const cmdOf = (pid) => {
+  if (PROC) {
+    try { return readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim(); }
+    catch { return ""; }
+  }
   try { return execFileSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" }); }
   catch { return ""; }
 };
@@ -40,7 +48,31 @@ export const cmdOf = (pid) => {
 //
 // Filtered HERE and not at the call sites, because it already existed at some of
 // them and the rest never got it.
-export function listeners(port) {
+export const listeners = (port) => (PROC ? procListeners(port) : lsofListeners(port));
+
+// The same question asked of /proc: the sockets listening (state 0A) on
+// 127.0.0.1:port, then which of OUR processes hold one. OURS is tested first, so
+// only those few have their descriptors read.
+function procListeners(port) {
+  const local = `0100007F:${Number(port).toString(16).toUpperCase().padStart(4, "0")}`;
+  const sockets = new Set(readFileSync("/proc/net/tcp", "utf8").split("\n")
+    .map((line) => line.trim().split(/\s+/))
+    .filter((f) => f[1] === local && f[3] === "0A")
+    .map((f) => `socket:[${f[9]}]`));
+  if (!sockets.size) return [];
+  const holds = (pid) => {
+    try {
+      return readdirSync(`/proc/${pid}/fd`).some((fd) => {
+        try { return sockets.has(readlinkSync(`/proc/${pid}/fd/${fd}`)); } catch { return false; }
+      });
+    } catch { return false; }
+  };
+  // Ascending, as `lsof -t` lists them: a caller reads the first.
+  return readdirSync("/proc").filter((pid) => /^\d+$/.test(pid) && OURS.test(cmdOf(pid)) && holds(pid))
+    .sort((a, b) => a - b);
+}
+
+export function lsofListeners(port) {
   try {
     return execFileSync("lsof", ["-nP", "-t", `-iTCP@127.0.0.1:${port}`, "-sTCP:LISTEN"],
                         { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
@@ -51,7 +83,7 @@ export function listeners(port) {
 
 // EVERY FIXTURE ON A PORT, LISTENING OR NOT.
 //
-// listeners() is `lsof -sTCP:LISTEN`, so it finds a process only while it HOLDS
+// listeners() is a LISTEN probe, so it finds a process only while it HOLDS
 // THE LISTEN. The standby's whole job is to hand the listen on and keep carrying
 // the address, so after a handover it is a live process no sweep can see.
 // Measured, two orphans side by side:
