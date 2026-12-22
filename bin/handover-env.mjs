@@ -18,10 +18,11 @@ import { claudeHome } from "../proxy/claude-home.mjs";
 // and CACHE_FIX_PROXY_CA_FILE, so write access to it is control of the proxy.
 //
 // ABSENCE MEANS INHERIT, NEVER UNSET. There is no syntax here that removes a
-// key, so deleting a line does not turn a switch off — the value the outgoing
-// holder carries stands, and one set through this file is then sticky across
-// every later handover. Turn a switch off by its own off value
-// (`CACHE_FIX_REQUEST_CAPTURE=0`), not by removing the line.
+// key, and what deleting a line leaves depends on how its value got in. A swap or
+// a restart put it only in that proxy, so the next spawn is without it. A SIGUSR2
+// put it into a holder's own env, where it is sticky across every later handover.
+// So turn a switch off by its own off value (`CACHE_FIX_REQUEST_CAPTURE=0`), not
+// by removing the line.
 //
 // Own module: the launcher is an executable, so importing it runs the CLI.
 // Parsed by hand, not util.parseEnv: measured undefined on node 18, which
@@ -39,6 +40,8 @@ export function handoverEnv(base, path = handoverEnvPath()) {
   // invisible here. It also means a file with no final newline loses its last
   // line, which is the fail-safe direction: the inherited value stands.
   for (const line of text.split("\n").slice(0, -1)) {
+    // spawn() THROWS on a NUL byte, and on one string of 128 KiB or more (Linux).
+    if (line.includes("\0") || Buffer.byteLength(line) >= 128 * 1024) continue;
     const eq = line.indexOf("=");
     if (eq < 1) continue;
     const k = line.slice(0, eq).trim();

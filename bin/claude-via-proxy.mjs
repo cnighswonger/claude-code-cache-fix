@@ -1391,7 +1391,9 @@ function holdPort(rest) {
           // only publisher never runs — and every sibling then builds a merged
           // bundle without us. Only in forward-proxy mode: reverse mode
           // terminates no TLS, so it has no CA to offer.
-          if (process.env.CACHE_FIX_FORWARD_PROXY === "on") publishOurCA(ourCAPath());
+          // fileEnv, not process.env: this is what THIS spawn's proxy was started
+          // with, and the handover file can set the mode and the CA dir.
+          if (fileEnv.CACHE_FIX_FORWARD_PROXY === "on") publishOurCA(ourCAPath(fileEnv));
         }
       };
       let buf = "";
@@ -1794,9 +1796,9 @@ function runProxy(rest) {
 // same order: CACHE_FIX_CA_DIR wins, else ${CLAUDE_CONFIG_DIR||~/.claude}/
 // cache-fix-ca. One function because two callers resolving it separately is how
 // a launcher comes to point at a different CA than the proxy generated.
-const ourCADir = () => process.env.CACHE_FIX_CA_DIR ||
-  join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "cache-fix-ca");
-const ourCAPath = () => join(ourCADir(), "ca.pem");
+const ourCADir = (env = process.env) => env.CACHE_FIX_CA_DIR ||
+  join(env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "cache-fix-ca");
+const ourCAPath = (env) => join(ourCADir(env), "ca.pem");
 
 const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
 

@@ -782,6 +782,31 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
                        CACHE_FIX_FORWARD_PROXY: "on" } });
     });
 
+    // The proxy takes these two from the handover file, so the holder has to
+    // publish by the same values or siblings trust a CA that signs nothing.
+    it("publishes the CA its proxy got from the handover file", async () => {
+      const cfg = mkdtempSync(join(tmpdir(), "ccf-runsvc-file-"));
+      const caDir = join(cfg, "ca-from-file");
+      const file = join(cfg, "handover.env");
+      writeFileSync(file, `CACHE_FIX_FORWARD_PROXY=on\nCACHE_FIX_CA_DIR=${caDir}\n`);
+      try {
+        await withHeldPort(async () => {
+          const published = join(cfg, "ca-trust.d", "ccf.pem");
+          const deadline = Date.now() + 15_000;
+          while (!existsSync(published) && Date.now() < deadline)
+            await new Promise((r) => setTimeout(r, 100));
+          assert.ok(existsSync(published),
+            `the file turned forward mode on and the holder published no CA to ${published}`);
+          assert.equal(readFileSync(published, "utf8"), readFileSync(join(caDir, "ca.pem"), "utf8"),
+            "the holder published a CA other than the one its proxy signs with");
+        }, { subcommand: "run-service",
+             extraEnv: { CACHE_FIX_HOLD_PORT: "", CLAUDE_CONFIG_DIR: cfg, CACHE_FIX_HANDOVER_ENV: file,
+                         CACHE_FIX_FORWARD_PROXY: undefined, CACHE_FIX_CA_DIR: undefined } });
+      } finally {
+        rmSync(cfg, { recursive: true, force: true });
+      }
+    });
+
     // Discoverable. An rc line must be able to ask whether this build has the
   // subcommand before using it — an older one reads `run-service` as a claude
   // argument and starts a proxy on its own default port instead.
@@ -2113,7 +2138,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // eslint-disable-next-line no-new-func
         const run = Function("chunkA", "chunkB", "reclaim", "spawnWhenReady", `
           let retired = false, child = null, childPort = 0, served = false, failures = 0;
-          const me = null, process = { env: {} };
+          const me = null, fileEnv = {};
           const publishOurCA = () => {}, ourCAPath = () => "";
           ${dispatch}
           let buf = "";

@@ -75,12 +75,34 @@ test("handoverEnv: junk lines are skipped, valid ones still applied", () => {
   assert.equal(handoverEnv({}, p).CACHE_FIX_PREFIXDIFF, "1");
 });
 
+// spawn() THROWS on these, synchronously, and the proxy spawn has no catch: the
+// holder dies with the port given up. A NUL byte anywhere (ERR_INVALID_ARG_VALUE),
+// or one string past Linux's 128 KiB per-argument limit (E2BIG).
+test("handoverEnv: a line spawn() would throw on is skipped, the others still land", () => {
+  const base = { CACHE_FIX_PROXY_UPSTREAM: "https://api.example.invalid" };
+  const bad = [
+    "CACHE_FIX_PROXY_UPSTREAM=http://a\0b",
+    "CACHE_FIX_\0KEY=1",
+    `CACHE_FIX_PROXY_UPSTREAM=${"a".repeat(128 * 1024)}`,
+  ];
+  for (const line of bad) {
+    const out = handoverEnv(base, withFile(`${line}\nCACHE_FIX_PREFIXDIFF=1\n`));
+    assert.deepEqual(out, { ...base, CACHE_FIX_PREFIXDIFF: "1" },
+      `a ${line.length}-character line spawn() cannot take reached the env`);
+  }
+  // One byte under the limit is a line spawn() takes, so it still lands.
+  const fits = "a".repeat(128 * 1024 - 1 - "CACHE_FIX_X=".length);
+  assert.equal(handoverEnv({}, withFile(`CACHE_FIX_X=${fits}\n`)).CACHE_FIX_X, fits);
+});
+
 test("handoverEnv: the default path is per config dir, and read live", () => {
   // Every other piece of CCF state goes through claudeHome(), for the reason
   // that module's own header gives: one proxy per CLAUDE_CONFIG_DIR, so a
   // single global file makes two of them share one override.
   const prev = process.env.CLAUDE_CONFIG_DIR;
+  const prevFile = process.env.CACHE_FIX_HANDOVER_ENV;
   try {
+    delete process.env.CACHE_FIX_HANDOVER_ENV;
     process.env.CLAUDE_CONFIG_DIR = "/tmp/cfg-a";
     assert.equal(handoverEnvPath(), join("/tmp/cfg-a", "cache-fix-handover.env"));
     // Read live, not frozen at import — the second config dir gets its own file.
@@ -89,16 +111,17 @@ test("handoverEnv: the default path is per config dir, and read live", () => {
     process.env.CACHE_FIX_HANDOVER_ENV = "/tmp/elsewhere.env";
     assert.equal(handoverEnvPath(), "/tmp/elsewhere.env", "the explicit override still wins");
   } finally {
-    delete process.env.CACHE_FIX_HANDOVER_ENV;
+    if (prevFile === undefined) delete process.env.CACHE_FIX_HANDOVER_ENV;
+    else process.env.CACHE_FIX_HANDOVER_ENV = prevFile;
     if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prev;
   }
 });
 
 // THE LIMIT, PINNED. A key absent from the file inherits; it does NOT unset. An
-// operator who turns a switch on here and then deletes the line still has it on,
-// on every handover after — so the documented way off is the switch's own off
-// value. Asserting it rather than leaving it to be discovered in production.
+// operator who turns a switch on here, hands over, and then deletes the line still
+// has it on, on every handover after, so the documented way off is the switch's
+// own off value. Asserting it rather than leaving it to be discovered in production.
 test("a key missing from the file is inherited, not cleared", () => {
   const p = withFile("CACHE_FIX_PREFIXDIFF=1\n");
   const out = handoverEnv({ CACHE_FIX_REQUEST_CAPTURE: "1" }, p);
