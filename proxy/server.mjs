@@ -646,11 +646,12 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
 // serving.
 export function createProxyServer() {
   const live = new Set();
-  const parked = new Map(); // socket -> bytesRead when its last reply finished
+  const parked = new Map(); // socket -> bytesRead when its last request ended
   const srv = http.createServer((req, res) => {
     live.add(res);
     res.on("close", () => live.delete(res));
-    res.on("finish", () => parked.set(req.socket, req.socket.bytesRead));
+    // Not at the reply's finish: that can come with the request body still on its way.
+    req.on("end", () => srv instanceof net.Server && parked.set(req.socket, req.socket.bytesRead));
     // BEFORE the handler, so a writeHead() that names its own headers keeps this
     // one — setHeader values survive writeHead unless writeHead repeats the name.
     // The in-flight reply still finishes normally; this only stops the NEXT
@@ -732,12 +733,15 @@ export function createProxyServer() {
   srv._live = live;
   srv._draining = false;
   srv.on("connection", (s) => s.once("close", () => parked.delete(s)));
-  // http's close() also sweeps, and takes a reply still flushing and, on Node 26,
-  // a connection yet to send its first request.
-  srv._unbind = net.Server.prototype.close.bind(srv);
+  // From Node 19 http's close() also sweeps, and takes a reply still flushing and,
+  // on 26, a connection yet to send its first request. Bun's server is no
+  // net.Server and its sockets never emit 'close': nothing is parked there.
+  srv._unbind = (srv instanceof net.Server ? net.Server.prototype.close : srv.close).bind(srv);
+  // net's close leaves http's interval holding the server. No connection is left, so http's can run.
+  srv.once("close", () => srv.close());
   srv._sweepIdle = () => {
     const busy = new Set([...live].map((res) => res.req.socket));
-    // A socket that has read since its last reply has begun its next request.
+    // A socket that has read since its last request ended has begun its next one.
     for (const [s, read] of parked) if (!busy.has(s) && s.bytesRead === read) s.destroy();
   };
   return srv;
@@ -1147,7 +1151,7 @@ export async function startProxy(options = {}) {
         // unhandled-rejection report to it. Both callbacks fire on the same
         // 'close' event, after the drain, so resolving is the true answer.
         server._unbind((err) => (err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve()));
-        // Or a quiet keep-alive holds this promise for the whole drain budget.
+        // Or a quiet keep-alive holds this promise until keepAliveTimeout, about a stop's whole 5 s.
         server._sweepIdle();
       }),
   };
@@ -1745,8 +1749,8 @@ if (invokedAsScript) {
       : 5_000;
     // TIME THE DRAIN THAT FINISHED, not only the one that was cut.
     // 6d6f01d set a 1800s handover budget with no way to see how close anything
-    // comes to it — a threshold with no instrument, which is the same defect as
-    // the Node 18 assumption above. The forced-close line reports only what was
+    // comes to it: a threshold with no instrument.
+    // The forced-close line reports only what was
     // open when patience ran out; it cannot say how much patience was NEEDED.
     // A drain that COMPLETED in N seconds is evidence N was safe to wait, and
     // that is the population a future threshold has to be chosen from. The

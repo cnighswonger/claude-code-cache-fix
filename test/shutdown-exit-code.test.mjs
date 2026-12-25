@@ -167,7 +167,7 @@ describe("SIGTERM exit code", () => {
   // against a proxy that never sent the header.
   //
   // AND THE CONNECTION MUST BE BUSY WHEN THE DRAIN STARTS. An IDLE keep-alive is
-  // closed by node itself at server.close(), so a fixture that signals between
+  // closed by the proxy's sweep at the stop, so a fixture that signals between
   // requests measures nothing — its socket is simply gone and the second request
   // gets no answer at all. Measured on 18.20.8 / 20.20.2 / 24.11.1 with a
   // request in flight across close():
@@ -214,8 +214,8 @@ describe("SIGTERM exit code", () => {
 
       // A RELAYED POST, not a GET on a made-up path: /v1/slow is a 404 the proxy
       // answers instantly, so the connection would be idle again when the signal
-      // lands and node would close it for us — the fixture would then measure
-      // node, not us. Measured that way first, and it is why this is a POST.
+      // lands and the sweep would close it: the fixture would then measure the
+      // sweep, not the header. Measured that way first, and it is why this is a POST.
       const body = JSON.stringify({ model: "claude-3", messages: [{ role: "user", content: "x" }] });
       const inflight = new Promise((resolve) => {
         let buf = "";
@@ -689,23 +689,35 @@ describe("SIGTERM exit code", () => {
     const fresh = await open();
     const kept = await open();
     const half = await open();
+    const late = await open();
+    const owing = await open();
+    // Answered at its headers: reverse mode has no such path.
+    const POST = "POST /nope HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n";
     try {
       // Opened after `fresh`, so its reply means `fresh` was accepted too.
       assert.match(await ask(kept), /^HTTP\/1\.1 200/);
       assert.match(await ask(half), /^HTTP\/1\.1 200/);
+      assert.match(await ask(late, POST), /^HTTP\/1\.1 404/);
+      late.s.write("{}");
+      // `owing` has its reply and still owes the body.
+      assert.match(await ask(owing, POST), /^HTTP\/1\.1 404/);
       half.s.write(GET.slice(0, -2));
       // A round trip after that write: the proxy has read the half request.
       assert.match(await ask(kept), /^HTTP\/1\.1 200/);
       const exited = new Promise((r) => proc.once("close", r));
       proc.kill("SIGTERM");
       await withDeadline(kept.closed, 2_000, proc, "a stop left an idle keep-alive open");
+      await withDeadline(late.closed, 2_000, proc,
+        "a stop left open a keep-alive whose body arrived after its reply");
+      assert.match(await ask(owing, "{}" + GET), /^HTTP\/1\.1 200/,
+        "the stop closed a connection whose request body was still on its way");
       assert.match(await ask(fresh), /^HTTP\/1\.1 200/,
         "the stop closed a connection that had not sent a request yet");
       assert.match(await ask(half, "\r\n"), /^HTTP\/1\.1 200/,
         "the stop closed a keep-alive that was midway through its next request");
       assert.equal(await withDeadline(exited, 30_000, proc, "the proxy never exited"), 0);
     } finally {
-      for (const c of [fresh, kept, half]) c.s.destroy();
+      for (const c of [fresh, kept, half, late, owing]) c.s.destroy();
       try { proc.kill("SIGKILL"); } catch {}
     }
   });
