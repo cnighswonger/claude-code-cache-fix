@@ -599,8 +599,10 @@ async function handlePassthrough(clientReq, clientRes) {
  * upstream headers arrive — so `mid-response` is an UPPER BOUND on user-visible
  * truncations, not a count of them. Measured: after writeHead and before the
  * first chunk, headersSent=true with socket.bytesWritten=0.
+ *
+ * `quiet`, `routes` and `owedAtStart` go after the words another program parses.
  */
-export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
+export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000, routes = "", quiet = "", owedAtStart = null) {
   const cut = ended + destroyed;
   // THE BUDGET IT ACTUALLY USED, not the constant this line was written against.
   // The two diverged the moment the handover path got its own, and a log that
@@ -609,7 +611,11 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
   const after = budgetMs % 1000 === 0 ? `${budgetMs / 1000}s` : `${budgetMs}ms`;
   if (cut > 0) {
     return `[cache-fix] shutdown: forcing close, cut ${cut} in-flight request(s) after ${after} `
-         + `(${ended} mid-response, ${destroyed} before headers)\n`;
+         + `(${ended} mid-response, ${destroyed} before headers)`
+         + (quiet ? ` quiet ${quiet}` : "")
+         + (routes ? ` routes: ${routes}` : "")
+         + (owedAtStart === null ? "" : `, owed ${owedAtStart} at the start`)
+         + `\n`;
   }
   // Not "idle": we did not measure idleness, we measured that no RESPONSE was
   // open. Naming the held count is what stops a reader concluding the stop was
@@ -625,6 +631,20 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
   return `[cache-fix] shutdown: forcing close after ${after}, cut no responses`
        + `${held === null ? "" : `, ${held} connection(s) still held`}`
        + ` (kind unknown; may include CONNECT tunnels and upgrades)\n`;
+}
+
+// A request target as a log line may show it: two path segments and no query
+// string, or "?" for any shape that might carry an authority or a fragment.
+export function drainRoute(url) {
+  if (typeof url !== "string") return "?";
+  const abs = parseAbsoluteForm(url);
+  // parseAbsoluteForm knows http and https only, so `//host`, `ftp://` and a
+  // CONNECT authority must not be read as paths.
+  if (!abs && !(url.startsWith("/") && !url.startsWith("//"))) return "?";
+  const path = abs?.pathname ?? url;
+  const route = "/" + path.split("?")[0].split("/").filter(Boolean).slice(0, 2).join("/");
+  // An authority or a fragment can also come through behind a single slash.
+  return /[@#]/.test(route) ? "?" : route;
 }
 
 // SHUTTING DOWN, read by the request handler. server.close() stops ACCEPTS; it
@@ -651,6 +671,8 @@ export function createProxyServer() {
   const srv = http.createServer((req, res) => {
     live.add(res);
     res.on("close", () => live.delete(res));
+    // The last write, from arrival on: a forced close reports the silence since.
+    res._wroteAt = Date.now();
     // BEFORE the handler, so a writeHead() that names its own headers keeps this
     // one — setHeader values survive writeHead unless writeHead repeats the name.
     // The in-flight reply still finishes normally; this only stops the NEXT
@@ -666,16 +688,19 @@ export function createProxyServer() {
                  "method:", req.method, "url:", req.url,
                  "headers:", redactHeaders(req.headers));
 
-        // Wrap res.write/res.end to log chunk-level activity when debug is on.
+        // Wrap res.write/res.end to stamp the last write, and to log chunk-level
+        // activity when debug is on.
         // These are sync monkey-patches; the inner debugLog self-gates so the
         // overhead is negligible when CACHE_FIX_DEBUG is unset.
         const originalWrite = res.write;
         const originalEnd = res.end;
         res.write = function (chunk, ...args) {
+          res._wroteAt = Date.now();
           debugLog(`[PROXY -> CLAUDE] Send chunk. Size: ${chunk ? chunk.length : 0} bytes`);
           return originalWrite.apply(res, [chunk, ...args]);
         };
         res.end = function (chunk, ...args) {
+          res._wroteAt = Date.now();
           debugLog("[PROXY -> CLAUDE] Close connection (res.end)");
           return originalEnd.apply(res, [chunk, ...args]);
         };
@@ -1752,6 +1777,8 @@ if (invokedAsScript) {
     // neighbour layer measured one legitimate drain at 1126.2s, so the range
     // this lives in is not hypothetical.
     const drainStart = Date.now();
+    // Read now, so that a clean line can say whether anything was owed.
+    const owedAtStart = active.server._live.size;
     active.close().finally(() => {
       const secs = ((Date.now() - drainStart) / 1000).toFixed(1);
       // PREFIXED like its two siblings above, and NOT the bare phrase
@@ -1760,7 +1787,7 @@ if (invokedAsScript) {
       // explicit path today so nothing collides — but two components sharing a
       // phrase across two logs is a wrong row that parses cleanly, which is the
       // kind of defect that has no symptom. Renamed before it shipped anywhere.
-      say(process.stderr, `[cache-fix] shutdown: drained clean in ${secs}s of ${budgetMs / 1000}s budget\n`);
+      say(process.stderr, `[cache-fix] shutdown: drained clean in ${secs}s of ${budgetMs / 1000}s budget, owed ${owedAtStart} at the start\n`);
       process.exit(handedOff ? 75 : 0);
     });
     // THE BUDGET IS 5 s ONLY WHERE SOMETHING IS WAITING ON OUR EXIT.
@@ -1818,7 +1845,12 @@ if (invokedAsScript) {
       // lying the moment anything drains the set synchronously. Do not
       // "simplify" the spread away.
       let ended = 0, destroyed = 0;
+      const routes = new Map(), quietMs = [], now = Date.now();
       for (const res of [...(active.server?._live ?? [])]) {
+        const route = drainRoute(res.req?.url);
+        routes.set(route, (routes.get(route) ?? 0) + 1);
+        // Read before res.end(), which stamps it again.
+        quietMs.push(now - res._wroteAt);
         try { if (res.headersSent) { res.end(); ended++; } else { res.destroy(); destroyed++; } } catch {}
       }
       // THE SAME EXIT CODE THE GRACEFUL PATH USES. It exits
@@ -1829,12 +1861,17 @@ if (invokedAsScript) {
       // reported EX_OK, and a supervisor keyed on 75 read "nothing to succeed
       // to" for a lineage that had a successor waiting.
       const code = handedOff ? 75 : 0;
+      const tally = [...routes].sort((a, b) => b[1] - a[1]).map(([r, n]) => `${r}=${n}`).join(" ");
+      // The range, not one value per reply: the line stays short at any count.
+      const lo = Math.min(...quietMs), hi = Math.max(...quietMs);
+      const secs = (ms) => (ms / 1000).toFixed(1);
+      const quiet = !quietMs.length ? "" : lo === hi ? `${secs(lo)}s` : `${secs(lo)}-${secs(hi)}s`;
       // getConnections is async, so the announce and the exit both live in its
       // callback. Its error arm passes null rather than 0 — an unknown count
       // must not print as "0 connections still held", which is the one reading
       // that would wrongly clear the stop.
       const finish = (held) => {
-        process.stderr.write(forcedCloseLine(ended, destroyed, held, budgetMs));
+        process.stderr.write(forcedCloseLine(ended, destroyed, held, budgetMs, tally, quiet, owedAtStart));
         // Then force whatever did not take the FIN. Node >=18.2; package.json
         // engines allows 18.0/18.1, where exiting without forcing is the only
         // option.

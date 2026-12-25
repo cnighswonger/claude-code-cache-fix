@@ -5,7 +5,7 @@ import net from "node:net";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { forcedCloseLine } from "../proxy/server.mjs";
+import { drainRoute, forcedCloseLine } from "../proxy/server.mjs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -135,6 +135,11 @@ describe("SIGTERM exit code", () => {
       // both left the suite green before this line existed.
       assert.match(stderr(), /cut 1 in-flight request\(s\) after 5s \(0 mid-response, 1 before headers\)/,
         `the forced close miscounted the never-answered request; stderr was:\n${stderr()}`);
+      // Nothing was ever written to it, so its silence dates from its arrival.
+      const quiet = / quiet (\d+\.\d)s routes: \/v1\/messages=1, owed 1 at the start\n/.exec(stderr());
+      assert.ok(Number(quiet?.[1]) >= 5,
+        `the line does not say how long the cut request had been silent, on which route, ` +
+        `or what was owed; stderr was:\n${stderr()}`);
 
       assert.ok(firstLine === null || !/^HTTP\/1\.[01] 2\d\d/.test(firstLine),
         `the shutdown answered a never-started response with ${JSON.stringify(firstLine)} — ` +
@@ -182,7 +187,7 @@ describe("SIGTERM exit code", () => {
       setTimeout(() => { r.writeHead(200, { "content-length": "2" }); r.end("ok"); }, 900);
     });
     await new Promise((r) => slow.listen(0, "127.0.0.1", r));
-    const { proc, port } = startProxy({
+    const { proc, port, stderr } = startProxy({
       CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${slow.address().port}`,
     });
     const p = await port;
@@ -229,6 +234,7 @@ describe("SIGTERM exit code", () => {
         setTimeout(() => { sock.off("data", onData); resolve(buf); }, 6000);
       });
       await new Promise((r) => setTimeout(r, 250));
+      const exited = exitOf(proc);
       proc.kill("SIGTERM");
       const midflight = await inflight;                // completes normally
       assert.match(midflight, /^HTTP\/1\.1 200/,
@@ -240,6 +246,9 @@ describe("SIGTERM exit code", () => {
         "a draining proxy served a new request on a held keep-alive and told the " +
         "client to keep it — so that client never reconnects and never reaches the " +
         "successor already serving on the inherited fd");
+      await exited;
+      assert.match(stderr(), /drained clean in [^\n]*, owed 1 at the start\n/,
+        `a clean stop that owed one reply reads like one that owed none: ${JSON.stringify(stderr())}`);
     } finally {
       sock.destroy();
       try { proc.kill("SIGKILL"); } catch {}
@@ -271,7 +280,7 @@ describe("SIGTERM exit code", () => {
     // A SUPERVISED STOP, so the budget named must be 5s: printing the 1800s
     // handover budget here would misreport the path as badly as the old
     // hardcoded "after 5s" misreported a handover.
-    assert.match(stderr(), /\[cache-fix\] shutdown: drained clean in \d+\.\d+s of 5s budget/,
+    assert.match(stderr(), /\[cache-fix\] shutdown: drained clean in \d+\.\d+s of 5s budget, owed 0 at the start\n/,
       `no clean-drain measurement on the supervised path: ${JSON.stringify(stderr().slice(-200))}`);
   });
 
@@ -284,15 +293,19 @@ describe("SIGTERM exit code", () => {
   it("exits 0 via the watchdog, ending an in-flight response with FIN not RST", async () => {
     const upstream = http.createServer((q, r) => {
       r.writeHead(200, { "content-type": "text/event-stream" });
+      q.resume();
+      // One chunk and then nothing, on the second route.
+      if (q.url.startsWith("/api/")) return r.write("data: 1\n\n");
       let n = 0;
       const t = setInterval(() => r.write(`data: ${++n}\n\n`), 100);
       r.on("close", () => clearInterval(t));
-      q.resume();
     });
     await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
 
     const { proc, port, stderr } = startProxy({
       CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
+      // So that a path other than /v1/messages is relayed, not answered 404.
+      CACHE_FIX_FORWARD_PROXY: "on",
     });
     try {
       const p = await port;
@@ -308,9 +321,16 @@ describe("SIGTERM exit code", () => {
       req.on("error", (e) => (outcome = outcome || e.code));
       req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
 
+      let silentChunks = 0;
+      http.get(`http://127.0.0.1:${p}/api/oauth/usage?tok=SECRET`, (res) => {
+        res.on("data", () => silentChunks++);
+        res.on("error", () => {});
+      }).on("error", () => {});
+
       const flowing = Date.now() + 10_000;
-      while (chunks === 0 && Date.now() < flowing) await new Promise((r) => setTimeout(r, 50));
-      assert.ok(chunks > 0, "premise: bytes must have reached the client before the shutdown");
+      while (!(chunks && silentChunks) && Date.now() < flowing) await new Promise((r) => setTimeout(r, 50));
+      assert.ok(chunks > 0 && silentChunks > 0,
+        "premise: bytes of both replies must have reached the client before the shutdown");
 
       const exited = exitOf(proc);
       const started = Date.now();
@@ -324,12 +344,22 @@ describe("SIGTERM exit code", () => {
       // AND SAY HOW MANY IT CUT. "forcing close" alone carries no number, so a
       // recycle that ended a live /v1/messages stream and one that merely
       // outwaited an idle socket print the same string. This fixture has
-      // exactly one streaming response open, so the count is knowable: 1, and
-      // it is mid-response because bytes already reached the client above.
-      assert.match(stderr(), /cut 1 in-flight request\(s\)/,
+      // exactly two responses open, so the count is knowable: 2, and both are
+      // mid-response because bytes already reached the client above.
+      assert.match(stderr(), /cut 2 in-flight request\(s\)/,
         `the forced close did not report what it cut; stderr was:\n${stderr()}`);
-      assert.match(stderr(), /1 mid-response/,
+      assert.match(stderr(), /2 mid-response/,
         "a response that had already sent bytes must be counted as mid-response");
+
+      // AND WHAT THEY WERE: one still delivering, one silent since before the stop.
+      const line = /^.*forcing close.*$/m.exec(stderr())[0];
+      const [, lo, hi = lo] = / quiet (\d+\.\d)(?:-(\d+\.\d))?s /.exec(line) ?? [];
+      assert.ok(Number(lo) < 2, `no reply reads as still delivering: ${line}`);
+      assert.ok(Number(hi) >= 5, `no reply reads as silent since before the stop: ${line}`);
+      assert.match(line,
+        / routes: (\/v1\/messages=1 \/api\/oauth=1|\/api\/oauth=1 \/v1\/messages=1), owed 2 at the start$/,
+        `the line does not name both routes and what was owed: ${line}`);
+      assert.doesNotMatch(line, /\?|SECRET/, `a query string reached the log: ${line}`);
 
       const deadline = Date.now() + 5000;
       while (outcome === null && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
@@ -500,6 +530,37 @@ describe("SIGTERM exit code", () => {
       "the forced-close line still hardcodes 5s, so an operator reading it cannot " +
       "tell a handover drain from a supervised stop");
     assert.match(forcedCloseLine(0, 0, 3, 1_800_000), /after 1800s, cut no responses/);
+  });
+
+  // Another program parses the words up to "before headers)".
+  it("adds quiet, routes and the owed count after that prefix, only when given them", () => {
+    const prefix = "[cache-fix] shutdown: forcing close, cut 3 in-flight request(s) after 5s "
+      + "(2 mid-response, 1 before headers)";
+    assert.equal(forcedCloseLine(2, 1, 0, 5_000), `${prefix}\n`);
+    assert.equal(forcedCloseLine(2, 1, 0, 5_000, "/v1/messages=3", "0.1-6.0s", 3),
+      `${prefix} quiet 0.1-6.0s routes: /v1/messages=3, owed 3 at the start\n`);
+  });
+
+  // A proxy sees whole request URLs, and the routes go into a log file.
+  it("the drain route tally never writes userinfo or a query string", () => {
+    assert.equal(drainRoute("/v1/messages?beta=true&tok=SECRET"), "/v1/messages");
+    assert.equal(drainRoute("http://user:hunter2@example.test/v1/messages?x=1"), "/v1/messages");
+    // Authority-first and fragment shapes, several of them behind a single
+    // leading slash, so a prefix test alone admits them.
+    for (const target of [
+      "//user:hunter2@example.test/v1/messages",
+      "ftp://user:hunter2@example.test/v1/messages",
+      "example.test:443",
+      "/http://user:hunter2@example.test/v1",
+      "/\\user:hunter2@example.test/x",
+      "/%2F%2Fuser:hunter2@example.test/x",
+      "/;user:hunter2@example.test/x",
+      "/v1/messages#tok=hunter2",
+      undefined,
+    ]) {
+      assert.equal(drainRoute(target), "?", `${target} was rendered as ${drainRoute(target)}`);
+    }
+    assert.equal(drainRoute("/a/b/c/d"), "/a/b", "the tally must stay two segments deep");
   });
 
   it("says it cut nothing when it cut nothing, and never calls that idle", () => {
