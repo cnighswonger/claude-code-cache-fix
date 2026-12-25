@@ -202,11 +202,11 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
   // and Number(undefined) are both 0.
   // THE PROXY child. A holder also parents a standby relay, so the first pid is
   // not reliably the one a case means to kill.
-  const proxyPid = () => {
+  const proxyPid = (besides) => {
     let out = "";
     try { out = execFileSync("pgrep", ["-P", String(launcher.pid)]).toString(); } catch { return 0; }
     const pid = Number(out.trim().split("\n").filter(Boolean)
-      .find((q) => /server\.mjs/.test(cmdOf(q))));
+      .find((q) => Number(q) !== besides && /server\.mjs/.test(cmdOf(q))));
     return Number.isInteger(pid) && pid > 1 ? pid : 0;
   };
   const killProxy = () => {
@@ -746,6 +746,136 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         while (body.startsWith("ERR:") && Date.now() < deadline) body = await get();
         assert.equal(JSON.parse(body).status, "ok", "the port did not come back under run-service");
       }, { subcommand: "run-service", extraEnv: { CACHE_FIX_HOLD_PORT: "" } });
+    });
+
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const until = async (cond, ms) => {
+      for (const by = Date.now() + ms; !(await cond()) && Date.now() < by;) await sleep(50);
+      return cond();
+    };
+    // A reply that never ends, and the count of its chunks that got through the proxy.
+    const endlessReply = async () => {
+      const upstream = http.createServer((q, r) => {
+        q.resume();
+        r.writeHead(200, { "content-type": "text/event-stream" });
+        let i = 0;
+        const t = setInterval(() => { try { r.write(`data: ${++i}\n\n`); } catch {} }, 50);
+        r.on("close", () => clearInterval(t));
+      });
+      await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+      let req;
+      const reply = {
+        chunks: 0,
+        upstream: `http://127.0.0.1:${upstream.address().port}`,
+        async open(port) {
+          req = http.request(
+            { host: "127.0.0.1", port, path: "/v1/messages", method: "POST",
+              headers: { "content-type": "application/json" } },
+            (res) => { res.on("data", () => { reply.chunks++; }); res.on("error", () => {}); });
+          req.on("error", () => {});
+          req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
+          // Long, because the upstream shares this process with sibling cases' lsof calls.
+          assert.ok(await until(() => reply.chunks > 0, 45_000), "premise: the reply never started streaming");
+        },
+        async moves() {
+          const late = reply.chunks;
+          return until(() => reply.chunks > late, 10_000);
+        },
+        close() {
+          req?.destroy();
+          upstream.closeAllConnections();
+          upstream.close();
+        },
+      };
+      return reply;
+    };
+
+    it("a stop returns when the proxy releases, and the reply outlives it", async () => {
+      const reply = await endlessReply();
+      let drainer = 0;
+      try {
+        await withHeldPort(async ({ proxyPid, launcher, exited, port }) => {
+          drainer = proxyPid();
+          assert.ok(drainer, "no proxy child, so there is nothing to drain");
+          await reply.open(port);
+
+          const t0 = Date.now();
+          launcher.kill("SIGTERM");
+          const left = await Promise.race([exited, new Promise((r) => setTimeout(() => r(false), 20_000))]);
+          assert.ok(left && Date.now() - t0 < 10_000,
+            `the stop took ${Date.now() - t0}ms: the holder must leave on the release line, not on its child's exit`);
+          // Past the 5s ceiling, which is what a proxy without a holder still has.
+          await sleep(7_000);
+          assert.ok(await reply.moves(),
+            `the reply stopped at ${reply.chunks} chunks: the stop returned by cutting it`);
+        }, { subcommand: "run-service", extraEnv: { CACHE_FIX_PROXY_UPSTREAM: reply.upstream } });
+      } finally {
+        reply.close();
+        // The drainer holds the holder's stderr pipe, which would keep this file alive.
+        if (drainer > 1) { try { process.kill(drainer, "SIGKILL"); } catch {} }
+      }
+    });
+
+    it("a draining proxy does not take its holder's later stop for a death", async () => {
+      const reply = await endlessReply();
+      let advertised = 0, stderr = "";
+      try {
+        await withHeldPort(async ({ get, proxyPid, launcher, exited, port }) => {
+          advertised = port;
+          launcher.stderr.on("data", (d) => { stderr += d; });
+          const drainer = proxyPid();
+          assert.ok(drainer, "no proxy child, so there is nothing to drain");
+          await reply.open(port);
+          process.kill(drainer, "SIGTERM"); // what the deploy watcher sends
+          assert.ok(await until(async () => proxyPid(drainer) && !(await get()).startsWith("ERR:"), 30_000),
+            "premise: the holder's next proxy never served");
+          await sleep(1_000); // ticks with the successor up
+          launcher.kill("SIGTERM");
+          assert.ok(await Promise.race([exited, sleep(20_000)]), "premise: the holder never stopped");
+          await sleep(3_000); // ticks with the holder gone
+
+          assert.doesNotMatch(stderr, /holder died/, "the draining proxy read a stop as its holder's death");
+          assert.deepEqual(onPort(port).filter((p) => /run-service/.test(cmdOf(p))), [],
+            "the service that was just stopped was started again");
+          assert.ok(await reply.moves(), `the reply stopped at ${reply.chunks} chunks. stderr:\n${stderr}`);
+        }, { subcommand: "run-service",
+             extraEnv: { CACHE_FIX_PROXY_UPSTREAM: reply.upstream,
+                         CACHE_FIX_SELF_HEAL: "on", CACHE_FIX_SELF_HEAL_MS: "100" } });
+      } finally {
+        reply.close();
+        // All in one pass, again until none is left: a holder killed first would be healed by its proxy.
+        for (let i = 0; advertised && i < 10 && onPort(advertised).length; i++) {
+          for (const p of onPort(advertised)) { try { process.kill(Number(p), "SIGKILL"); } catch {} }
+          await sleep(200);
+        }
+      }
+    });
+
+    it("signals its proxy with SIGUSR2 when it hands the port on", async () => {
+      const dir = mkdtempSync(join(tmpdir(), "ccf-signal-"));
+      const log = join(dir, "signals");
+      // A stand-in proxy that writes down the word it was sent.
+      const standIn = `import { appendFileSync } from "node:fs";
+for (const s of ["SIGHUP", "SIGUSR2"]) process.on(s, () => { appendFileSync(${JSON.stringify(log)}, s + "\\n"); process.exit(0); });
+appendFileSync(${JSON.stringify(log)}, "up\\n");
+process.stdout.write("proxy listening on 127.0.0.1:" + process.env.CACHE_FIX_PROXY_PORT + "\\n");
+setInterval(() => {}, 1e9);
+`;
+      const logged = () => existsSync(log) ? readFileSync(log, "utf8") : "";
+      const until = async (re) => {
+        for (const by = Date.now() + 20_000; !re.test(logged()) && Date.now() < by;) await new Promise((r) => setTimeout(r, 50));
+        return re.exec(logged())?.[0];
+      };
+      try {
+        await withFakeProxy(standIn, async ({ launcher, stderr }) => {
+          assert.ok(await until(/^up$/m), `premise: the holder never started its proxy: ${stderr()}`);
+          launcher.kill("SIGUSR2");
+          assert.equal(await until(/^SIG\w+/m), "SIGUSR2",
+            "a proxy told SIGHUP cannot know a successor is serving, and takes it for a stop");
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     // A supervisor that only ever runs `run-service` must still publish our CA,
@@ -2092,7 +2222,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // eslint-disable-next-line no-new-func
         const run = Function("chunkA", "chunkB", "reclaim", "spawnWhenReady", `
           let retired = false, child = null, childPort = 0, served = false, failures = 0;
-          const me = null, process = { env: {} };
+          const me = null, process = { env: {} }, stopping = false, settle = () => {};
           const publishOurCA = () => {}, ourCAPath = () => "";
           ${dispatch}
           let buf = "";

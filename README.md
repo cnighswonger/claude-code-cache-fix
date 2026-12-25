@@ -450,6 +450,8 @@ All proxy settings are controlled via environment variables. Set them before sta
 | `CACHE_FIX_FORWARD_PROXY` | unset | Set to `on` for forward-proxy mode (HTTP CONNECT + selective MITM of the upstream host) so the client points `HTTPS_PROXY` at the proxy instead of `ANTHROPIC_BASE_URL`, keeping Remote Control enabled. See [Forward-proxy mode](#forward-proxy-mode-keeps-remote-control-working). |
 | `CACHE_FIX_CA_DIR` | `~/.claude/cache-fix-ca` | Directory for the forward-proxy CA/leaf cert (generated once on first start). The client trusts `ca.pem` via `NODE_EXTRA_CA_CERTS`. |
 | `CACHE_FIX_PROXY_TIMEOUT` | `600000` | Request timeout in milliseconds |
+| `CACHE_FIX_DRAIN_MS` | `1800000` | Backstop for the drain of a proxy nobody waits for (a handover, or a stop under a holder): past it, replies still moving are waited for and the rest are closed. A proxy without a holder keeps its 5 s ceiling at a stop. |
+| `CACHE_FIX_DRAIN_STALL_MS` | `90000` | In such a drain, a reply with no byte written for this long is closed on its own. Both settings take a plain non-negative number of milliseconds, and anything else means the default. |
 | `CACHE_FIX_EXTENSIONS_DIR` | `proxy/extensions/` | Directory for extension `.mjs` files |
 | `CACHE_FIX_EXTENSIONS_CONFIG` | `proxy/extensions.json` | Extension configuration file |
 | `CACHE_FIX_DEBUG` | `0` | Enable debug logging |

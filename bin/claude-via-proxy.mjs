@@ -912,7 +912,7 @@ function holdPort(rest) {
       // child are still holding it.
       try { holder.closeStandby(); } catch { }
       // Set in the spawn gate below, once the successor exists and we have
-      // SIGHUP'd our child: from there the handover is announced and this holder
+      // signalled our child: from there the handover is announced and this holder
       // is leaving, so a late 'error' has nothing to recover into and may only
       // report.
       let left = false;
@@ -1009,11 +1009,12 @@ function holdPort(rest) {
         // mutually exclusive, so nothing reaches recovery after departure today;
         // it is kept so a future reordering cannot quietly re-arm a holder that
         // has already handed the address on.
+        // The child gets SIGUSR2, not the stop's SIGHUP, so it knows a successor serves (`child` is our own spawn).
         successor.once("spawn", () => {
           // The child under us keeps serving until IT is replaced by the
           // successor's own child; nothing here interrupts the accept path.
           if (child && child.exitCode === null && !child.signalCode) {
-            try { child.kill("SIGHUP"); } catch { }
+            try { child.kill("SIGUSR2"); } catch { }
           }
           left = true;
           settle(0);
@@ -1337,6 +1338,8 @@ function holdPort(rest) {
         if (!retired && line.includes("releasing the listening socket")) {
           retired = true;
           if (child === me) child = null;
+          // A stop ends at the release, not at the child's exit, so a held proxy can finish its replies.
+          if (stopping) return settle(0);
           // "(handed off)" means the proxy already put its own successor on the
           // socket before announcing, and that successor is serving right now.
           // Reclaiming would take the port from a live proxy and spawning would
@@ -1421,11 +1424,7 @@ function holdPort(rest) {
         // bookkeeping, not an event. Respawning here would put a second proxy
         // beside the one that replaced it.
         //
-        // But a retiring proxy is STILL what a shutdown is waiting on when the
-        // holder was signalled while it drained. Returning unconditionally left
-        // `settle()` uncalled, so the holder never resolved and never exited —
-        // measured on the personal Mac: the suite hung for 25 minutes with five
-        // run-service holders alive after their SIGTERM.
+        // A stopping holder has normally settled on the release line already, and settling again is harmless.
         if (retired) return stopping ? settle(code) : undefined;
         childPort = 0;
         if (child === me) child = null;

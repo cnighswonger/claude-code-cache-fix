@@ -6,6 +6,7 @@ import http from "node:http";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { forcedCloseLine } from "../proxy/server.mjs";
+import * as server from "../proxy/server.mjs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
@@ -85,6 +86,56 @@ function exitOf(proc) {
   return withDeadline(
     new Promise((resolve) => proc.on("exit", (code, signal) => resolve({ code, signal }))),
     30_000, proc, "the proxy never exited");
+}
+
+// "exit" can arrive before the child's last stderr lines have been read.
+function stderrEnd(proc) {
+  return new Promise((resolve) => {
+    if (proc.stderr.readableEnded) return resolve();
+    const t = setTimeout(resolve, 5_000);
+    proc.stderr.once("end", () => { clearTimeout(t); resolve(); });
+  });
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const listening = async (srv) => {
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  return srv.address().port;
+};
+
+// A request on its own socket: the drain's byte count belongs to the socket.
+function rawPost(port, extraHeader = "") {
+  const c = net.connect(port, "127.0.0.1", () => c.write(
+    `POST /v1/messages HTTP/1.1\r\nHost: x\r\ncontent-type: application/json\r\n${extraHeader}` +
+    "content-length: 2\r\n\r\n{}"));
+  c.on("error", () => {});
+  return c;
+}
+
+// An SSE upstream that keeps writing. A request with `x-fixture: stall` gets no
+// reply at all, so one server holds a moving reply and a stalled one.
+function sseUpstream() {
+  return http.createServer((q, r) => {
+    q.resume();
+    if (q.headers["x-fixture"] === "stall") return;
+    r.writeHead(200, { "content-type": "text/event-stream" });
+    let n = 0;
+    const t = setInterval(() => { try { r.write(`data: ${++n}\n\n`); } catch {} }, 100);
+    r.on("close", () => clearInterval(t));
+  });
+}
+
+// A streamed request through the proxy, counting the chunks that arrive.
+function openStream(port) {
+  const got = { chunks: 0 };
+  const req = http.request(
+    { host: "127.0.0.1", port, path: "/v1/messages", method: "POST",
+      headers: { "content-type": "application/json" } },
+    (res) => { res.on("data", () => got.chunks++); res.on("error", () => {}); });
+  req.on("error", () => {});
+  req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
+  return got;
 }
 
 describe("SIGTERM exit code", () => {
@@ -471,24 +522,36 @@ describe("SIGTERM exit code", () => {
   // for which arm, and a grep for "handedOff" passes on the comment above it.
   it("spends the 5s outage budget only where something waits on our exit", () => {
     const src = readFileSync(serverPath, "utf8");
-    const expr = /const budgetMs = handedOff\n?[\s\S]*?;\n/.exec(src)?.[0];
-    assert.ok(expr, "the drain budget is no longer chosen here — this tests nothing");
+    const expr = /const unwaited = [\s\S]*?;\n\s*const budgetMs = [\s\S]*?;\n/.exec(src)?.[0];
+    assert.ok(expr, "the drain budget is no longer chosen here, so this tests nothing");
 
-    const pick = (handedOff, env) => {
+    const pick = (arms, env = {}) => {
       // eslint-disable-next-line no-new-func
-      return Function("handedOff", "process", `${expr} return budgetMs;`)(handedOff, { env });
+      return Function("handedOff", "handoverRelease", "heldByLiveHolder", "process", "drainBudgetMs",
+        `${expr} return budgetMs;`)(
+          !!arms.handedOff, !!arms.handoverRelease, !!arms.heldByLiveHolder, { env }, server.drainBudgetMs);
     };
-    assert.equal(pick(false, {}), 5_000,
-      "a SUPERVISED stop no longer uses the 5s it was measured for — systemd waits " +
-      "serially there, so a longer grace is downtime");
-    assert.ok(pick(true, {}) >= 600_000,
-      `a HANDOVER got ${pick(true, {})}ms — nothing waits on that path and the ` +
-      `short budget is what cut 16 mid-response replies on the last deploy`);
-    assert.equal(pick(true, { CACHE_FIX_DRAIN_MS: "90000" }), 90_000,
-      "CACHE_FIX_DRAIN_MS does not move the handover budget");
-    assert.equal(pick(false, { CACHE_FIX_DRAIN_MS: "90000" }), 5_000,
-      "CACHE_FIX_DRAIN_MS moved the SUPERVISED budget too — that one is bounded by " +
-      "the unit's TimeoutStopSec and is not the operator's to raise from here");
+    assert.equal(pick({}), 5_000,
+      "a stop without a holder no longer uses the 5s it was measured for: that wait is serial, " +
+      "so a longer grace is downtime");
+    for (const arm of ["handedOff", "handoverRelease", "heldByLiveHolder"]) {
+      assert.equal(pick({ [arm]: true }), 1_800_000, `nothing waits on our exit when ${arm}`);
+      assert.equal(pick({ [arm]: true }, { CACHE_FIX_DRAIN_MS: "90000" }), 90_000,
+        `CACHE_FIX_DRAIN_MS does not move the budget when ${arm}`);
+    }
+    assert.equal(pick({}, { CACHE_FIX_DRAIN_MS: "90000" }), 5_000,
+      "CACHE_FIX_DRAIN_MS moved the budget of a proxy without a holder, which is bounded by " +
+      "the unit's TimeoutStopSec");
+  });
+
+  it("reads a drain budget only from a plain non-negative decimal", () => {
+    for (const junk of [undefined, null, "", "abc", "-1", "-0", " ", "\t", "\n", "1e3", "Infinity"]) {
+      assert.equal(server.drainBudgetMs(junk, 90_000), 90_000,
+        `${JSON.stringify(junk)} was read as a budget, and a zero or negative one cuts every reply at once`);
+    }
+    assert.equal(server.drainBudgetMs("0", 90_000), 0, "an explicit zero is not an absent setting");
+    assert.equal(server.drainBudgetMs("30000", 90_000), 30_000);
+    assert.equal(server.drainBudgetMs(" 5 ", 90_000), 5, "a padded number still parses");
   });
 
   // AND THE LINE MUST NAME THE BUDGET IT ACTUALLY USED. The two diverged the
@@ -606,4 +669,216 @@ describe("SIGTERM exit code", () => {
     }
   });
 
+  it("ends the stalled reply at a handover and keeps the moving one", async () => {
+    const upstream = sseUpstream();
+    const { proc, port, stderr } = startProxy({
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${await listening(upstream)}`,
+      CACHE_FIX_DRAIN_STALL_MS: "1500",
+      CACHE_FIX_DRAIN_MS: "60000",
+    });
+    let c;
+    try {
+      const p = await port;
+      const moving = openStream(p);
+      c = rawPost(p, "x-fixture: stall\r\n");
+      let stalledClosed = false;
+      c.on("close", () => (stalledClosed = true));
+      const flowing = Date.now() + 10_000;
+      while (moving.chunks === 0 && Date.now() < flowing) await sleep(50);
+      assert.ok(moving.chunks > 0, "premise: one reply must be delivering before the handover");
+      assert.ok(!stalledClosed, "premise: the stalled one must still be open at the handover");
+
+      const before = moving.chunks;
+      proc.kill("SIGUSR2");
+      await sleep(4_500);
+
+      assert.ok(stalledClosed,
+        "the reply that wrote nothing was still open three stall windows into the drain");
+      assert.ok(moving.chunks > before,
+        `the moving reply stopped during the drain (${before} -> ${moving.chunks}). stderr:\n${stderr()}`);
+      assert.equal(proc.exitCode ?? proc.signalCode, null, "the drain ended while a reply was still moving");
+    } finally {
+      c?.destroy();
+      proc.kill("SIGKILL");
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
+  it("does not answer 200 for a stall that delivered no byte, nor call that drain clean", async () => {
+    // Headers buffered in the proxy, not one byte on the client's wire.
+    const upstream = http.createServer((q, r) => {
+      q.resume();
+      r.writeHead(200, { "content-type": "text/event-stream" });
+      r.flushHeaders();
+    });
+    const { proc, port, stderr } = startProxy({
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${await listening(upstream)}`,
+      CACHE_FIX_DRAIN_STALL_MS: "1500",
+      CACHE_FIX_DRAIN_MS: "60000",
+    });
+    let c;
+    try {
+      let seen = "";
+      c = rawPost(await port);
+      c.on("data", (b) => (seen += b));
+      await sleep(1_000);
+      assert.equal(seen, "", "premise: nothing must have reached the client before the handover");
+
+      const exited = exitOf(proc);
+      proc.kill("SIGUSR2");
+      await exited;
+      await stderrEnd(proc);
+
+      assert.match(stderr(), /drain destroyed one connection .*\(before headers\)/,
+        `a reply with no byte delivered must be reset, not ended. stderr:\n${stderr()}`);
+      assert.equal(seen, "", "an empty 200 reads as a success, so the client never retries");
+      assert.match(stderr(), /shutdown: drained in \d+\.\d+s of 60s budget, 1 ended on the stall test/,
+        `a drain that ended a reply must not call itself clean. stderr:\n${stderr()}`);
+    } finally {
+      c?.destroy();
+      proc.kill("SIGKILL");
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
+  it("ends a stalled reply once, and the budget does not count it again", async () => {
+    // More than the socket buffers hold, then silence: with a client that never
+    // reads, the FIN of the ended reply cannot flush.
+    const blob = "x".repeat(256 * 1024);
+    const upstream = http.createServer((q, r) => {
+      q.resume();
+      r.writeHead(200, { "content-type": "text/event-stream" });
+      for (let i = 0; i < 200; i++) r.write(`data: ${blob}\n\n`);
+    });
+    const { proc, port, stderr } = startProxy({
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${await listening(upstream)}`,
+      CACHE_FIX_DRAIN_STALL_MS: "800",
+      CACHE_FIX_DRAIN_MS: "3000",
+    });
+    let c;
+    try {
+      c = rawPost(await port);
+      c.pause();
+      await sleep(1_000);
+
+      const exited = exitOf(proc);
+      proc.kill("SIGUSR2");
+      await exited;
+      await stderrEnd(proc);
+
+      assert.equal(stderr().match(/drain ended one connection .*\(mid-response\)/g)?.length, 1,
+        `bytes had reached the client, so the reply is ended, once. stderr:\n${stderr()}`);
+      assert.match(stderr(), /cut no responses[^\n]*BACKSTOP budget[^\n]*1 ended on the stall test, 0 response\(s\) still owed/,
+        `the reply the stall test ended was counted a second time. stderr:\n${stderr()}`);
+    } finally {
+      c?.destroy();
+      proc.kill("SIGKILL");
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
+  it("counts a reply that had ended by itself as owed, not as a stall", async () => {
+    // A buffered reply is ended in one call, however much of it is still queued.
+    const body = Buffer.alloc(16 * 1024 * 1024, 0x61);
+    const upstream = http.createServer((q, r) => {
+      q.resume();
+      setTimeout(() => {
+        r.writeHead(200, { "content-type": "application/json", "content-length": body.length });
+        r.end(body);
+      }, 1_200);
+    });
+    const { proc, port, stderr } = startProxy({
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${await listening(upstream)}`,
+      CACHE_FIX_DRAIN_STALL_MS: "1500",
+      CACHE_FIX_DRAIN_MS: "2500",
+    });
+    let c;
+    try {
+      c = rawPost(await port);
+      const exited = exitOf(proc);
+      await sleep(800);
+      proc.kill("SIGUSR2");
+      await exited;
+      await stderrEnd(proc);
+
+      assert.match(stderr(), /cut 1 in-flight request\(s\) after \d+s .*BACKSTOP budget.*0 ended on the stall test, 1 response\(s\) still owed/,
+        `the unflushed reply was cut at the budget without being counted as owed. stderr:\n${stderr()}`);
+      assert.doesNotMatch(stderr(), /drain ended one connection/,
+        "ending an already ended reply cuts nothing, so it must not be reported");
+    } finally {
+      c?.destroy();
+      proc.kill("SIGKILL");
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
+  it("a stop under a live holder waits past the budget for a moving reply, and says so", async () => {
+    const upstream = sseUpstream();
+    // Our own pid as the holder: we are the proxy's parent, as a holder is.
+    const { proc, port, stderr } = startProxy({
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${await listening(upstream)}`,
+      CACHE_FIX_HELD_BY: String(process.pid),
+      CACHE_FIX_DRAIN_STALL_MS: "5000",
+      CACHE_FIX_DRAIN_MS: "2000",
+    });
+    try {
+      const reply = openStream(await port);
+      while (reply.chunks < 3) await sleep(100);
+      // A holder forwards every stop as SIGHUP.
+      proc.kill("SIGHUP");
+      await sleep(4_000);
+
+      assert.doesNotMatch(stderr(), /forcing close/, `a moving reply was cut at the budget:\n${stderr()}`);
+      assert.match(stderr(), /still waiting/, `the drain outlived its budget in silence:\n${stderr()}`);
+      assert.equal(proc.exitCode, null, "the drain ended under a reply that was still moving");
+    } finally {
+      proc.kill("SIGKILL");
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
+
+  it("relays other paths on a kept connection while it drains, in forward mode", async () => {
+    const upstream = http.createServer((q, r) => {
+      q.resume();
+      setTimeout(() => { r.writeHead(200, { "content-length": "2" }); r.end("ok"); },
+        q.url === "/v1/messages" ? 900 : 0);
+    });
+    const { proc, port } = startProxy({
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${await listening(upstream)}`,
+      CACHE_FIX_FORWARD_PROXY: "on",
+    });
+    let sock;
+    try {
+      sock = net.connect(await port, "127.0.0.1");
+      sock.on("error", () => {});
+      const ask = (raw, done) => new Promise((resolve) => {
+        let buf = "";
+        const finish = () => { sock.off("data", onData); clearTimeout(t); resolve(buf); };
+        const onData = (d) => { buf += d; if (done.test(buf)) finish(); };
+        const t = setTimeout(finish, 6_000);
+        sock.on("data", onData);
+        sock.write(raw);
+      });
+      const inflight = ask(
+        "POST /v1/messages HTTP/1.1\r\nHost: x\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+        /\r\n\r\nok/);
+      await sleep(250);
+      proc.kill("SIGTERM");
+      assert.match(await inflight, /^HTTP\/1\.1 200/, "premise: the reply in flight must finish");
+
+      const after = await ask("GET /api/other HTTP/1.1\r\nHost: x\r\n\r\n", /\r\n\r\n/);
+      assert.match(after, /^HTTP\/1\.1 200/,
+        `a draining proxy stopped relaying, so the client got a reply it will not retry: ${after.slice(0, 80)}`);
+    } finally {
+      sock?.destroy();
+      proc.kill("SIGKILL");
+      upstream.closeAllConnections();
+      upstream.close();
+    }
+  });
 });

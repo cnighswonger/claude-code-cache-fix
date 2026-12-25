@@ -600,7 +600,7 @@ async function handlePassthrough(clientReq, clientRes) {
  * truncations, not a count of them. Measured: after writeHead and before the
  * first chunk, headersSent=true with socket.bytesWritten=0.
  */
-export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
+export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000, why = "") {
   const cut = ended + destroyed;
   // THE BUDGET IT ACTUALLY USED, not the constant this line was written against.
   // The two diverged the moment the handover path got its own, and a log that
@@ -609,7 +609,7 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
   const after = budgetMs % 1000 === 0 ? `${budgetMs / 1000}s` : `${budgetMs}ms`;
   if (cut > 0) {
     return `[cache-fix] shutdown: forcing close, cut ${cut} in-flight request(s) after ${after} `
-         + `(${ended} mid-response, ${destroyed} before headers)\n`;
+         + `(${ended} mid-response, ${destroyed} before headers)` + why + `\n`;
   }
   // Not "idle": we did not measure idleness, we measured that no RESPONSE was
   // open. Naming the held count is what stops a reader concluding the stop was
@@ -624,7 +624,13 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
   // the number says, and the number is the only thing this redesign added.
   return `[cache-fix] shutdown: forcing close after ${after}, cut no responses`
        + `${held === null ? "" : `, ${held} connection(s) still held`}`
-       + ` (kind unknown; may include CONNECT tunnels and upgrades)\n`;
+       + ` (kind unknown; may include CONNECT tunnels and upgrades)` + why + `\n`;
+}
+
+// Number() reads blank as 0, and a zero or negative budget nobody meant cuts every reply at once.
+export function drainBudgetMs(raw, fallback) {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return /^\d+(\.\d+)?$/.test(s) && Number.isFinite(Number(s)) ? Number(s) : fallback;
 }
 
 // SHUTTING DOWN, read by the request handler. server.close() stops ACCEPTS; it
@@ -650,6 +656,9 @@ export function createProxyServer() {
   const live = new Set();
   const srv = http.createServer((req, res) => {
     live.add(res);
+    // The drain dates a silent reply from here; the byte count is the socket's, so a reused one does not start at 0.
+    res._bornAt = Date.now();
+    res._bornBytes = res.socket?.bytesWritten ?? 0;
     res.on("close", () => live.delete(res));
     // BEFORE the handler, so a writeHead() that names its own headers keeps this
     // one — setHeader values survive writeHead unless writeHead repeats the name.
@@ -848,16 +857,15 @@ const HANDED_DOWN = {
 delete process.env.LISTEN_FDS;
 delete process.env.LISTEN_PID;
 
-// RELEASING IS A LINEAGE-WIDE FACT, and this guard is DEFENCE IN DEPTH rather
-// than the fix for a live defect — the first version of this comment said
-// otherwise and was wrong.
+// RELEASING IS A LINEAGE-WIDE FACT: a holder stops on the release line, so it
+// leaves before its draining child, and this guard stops that child healing.
 //
 // What was measured: nine stray holders on the work Mac were told to release and
 // nine were back on the same ports in 23 seconds. I attributed that to this
 // timer not seeing `releasing`. Re-measured afterwards and the attribution does
-// not hold: on current code the child ALWAYS dies before its holder (0 samples
+// not hold: on that code the child ALWAYS died before its holder (0 samples
 // of the reverse across 200 at 50ms), because forward() signals the child and
-// the holder only settles on its exit. The nine were 4-27h old and predate
+// the holder then settled only on its exit. The nine were 4-27h old and predate
 // today's SIGHUP handler, so SIGHUP took node's DEFAULT and killed them without
 // telling their children — the orphans then self-healed, correctly.
 //
@@ -866,6 +874,10 @@ delete process.env.LISTEN_PID;
 // stopping its child re-opens the race silently. A flag survives new call sites;
 // an ordering does not.
 let releasingPort = false;
+// Only SIGUSR2 sets this: SIGHUP cannot say a successor is serving, because every stop sends it too.
+let handoverRelease = false;
+// A drain under a live holder, which places our successor: that one heals for itself.
+let drainingUnderHolder = false;
 
 function inheritedFd() {
   if (!(HANDED_DOWN.fds >= 1)) return null;
@@ -1118,13 +1130,6 @@ export async function startProxy(options = {}) {
     inheritedSocket: listenFd === 3,
     close: () =>
       new Promise((resolve, reject) => {
-        // Retire this instance's forward-mode vote exactly once (guarded
-        // against double-close): routing/health stop passthrough behavior and
-        // the process-wide self-heal is removed with the last live instance.
-        if (!closed) {
-          closed = true;
-          if (forwardAttached) { _forwardActive--; removeSelfHeal(); }
-        }
         try { stopOAuthRefresher(); } catch {}
         try {
           if (watcher) watcher.close();
@@ -1137,7 +1142,17 @@ export async function startProxy(options = {}) {
         // rejection; only the process.exit() inside .finally() beat the
         // unhandled-rejection report to it. Both callbacks fire on the same
         // 'close' event, after the drain, so resolving is the true answer.
-        server.close((err) => (err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve()));
+        server.close((err) => {
+          // Retire this instance's forward-mode vote exactly once (guarded
+          // against double-close): routing/health stop passthrough behavior and
+          // the process-wide self-heal is removed with the last live instance.
+          // Only once drained, or a request on a kept connection gets a 404 meanwhile.
+          if (!closed) {
+            closed = true;
+            if (forwardAttached) { _forwardActive--; removeSelfHeal(); }
+          }
+          return err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve();
+        });
         // NODE 18 DOES NOT DO THIS FOR US, and ba2375b silently assumed it did.
         // From 19 on, close() closes idle keep-alives itself; 18.20.8 does not —
         // measured, close never fires where 20.20.2 and 24.11.1 report 1-2 ms.
@@ -1491,13 +1506,15 @@ function exitWithParent() {
   // that legitimately changes on every handover.
   const heldBy = process.env.CACHE_FIX_HELD_BY;
   const advertised = process.env.CACHE_FIX_HELD_PORT;
-  setInterval(() => {
+  const healTick = setInterval(() => {
     // Two facts, both free, and no probe: the marker outlives the holder
     // because it is our own environment, while our ppid moves to 1 the instant
     // the holder dies. The two disagreeing IS the orphaning. `born` is no
     // longer consulted — it could not tell a dead holder from a predecessor
     // that exited on purpose.
     if (releasingPort) return;          // asked to let go: do not resurrect the lineage
+    // Looked for while the holder still lives: after a stop nothing serves, and we would start it again.
+    if (drainingUnderHolder && successorServing(advertised)) { clearInterval(healTick); return; }
     if (!heldBy || heldBy === String(process.ppid)) return;
     // The holder is gone and every session on this box has HTTPS_PROXY baked at
     // exec — they cannot be re-pointed, so the address must get an owner back.
@@ -1607,6 +1624,8 @@ if (invokedAsScript) {
   // The supervisor is stopping US, not redeploying: leave without putting a
   // successor on the socket. See the holder's `forward()`.
   process.on("SIGHUP", () => { releasing = true; releasingPort = true; onSignal(); });
+  // The holder put a successor on the socket before asking us to go, so nothing waits on this exit.
+  process.on("SIGUSR2", () => { releasing = true; releasingPort = true; handoverRelease = true; onSignal(); });
   startProxy()
     .then((handle) => {
       active = handle;
@@ -1644,7 +1663,7 @@ if (invokedAsScript) {
       return;
     }
     // Stop listening FIRST, then say so. server.close() unbinds at once and
-    // only then drains in-flight requests — up to the 5s below — so a
+    // only then drains in-flight requests (up to the budget below), so a
     // supervisor that waits for our EXIT sees the port unowned for the whole
     // drain (measured: 43 ECONNREFUSED across 3 SIGTERMs with 4 concurrent
     // clients). Announcing lets it take the port back immediately instead.
@@ -1702,6 +1721,7 @@ if (invokedAsScript) {
     // next child on the descriptor it never let go of.
     const heldByLiveHolder = !!process.env.CACHE_FIX_HELD_BY
       && process.env.CACHE_FIX_HELD_BY === String(process.ppid);
+    drainingUnderHolder = heldByLiveHolder;
     const askForSuccessor = active.inheritedSocket && !releasing && !heldByLiveHolder;
     // WHETHER ONE ACTUALLY STARTED, which is not the same question as whether we
     // wanted one. The announcement below used to be keyed on the WANT, so a
@@ -1739,8 +1759,10 @@ if (invokedAsScript) {
     // PEAK CONCURRENT 4 and 3 still alive after 4 deploys.
     say(process.stdout,
         `proxy releasing the listening socket${handedOff ? " (handed off)" : ""}\n`);
-    const budgetMs = handedOff
-      ? (Number(process.env.CACHE_FIX_DRAIN_MS) || 1_800_000)
+    // Nothing waits on our exit when a successor already serves, or when a live holder settles on our release line.
+    const unwaited = handedOff || handoverRelease || heldByLiveHolder;
+    const budgetMs = unwaited
+      ? drainBudgetMs(process.env.CACHE_FIX_DRAIN_MS, 1_800_000)
       : 5_000;
     // TIME THE DRAIN THAT FINISHED, not only the one that was cut.
     // 6d6f01d set a 1800s handover budget with no way to see how close anything
@@ -1752,6 +1774,8 @@ if (invokedAsScript) {
     // neighbour layer measured one legitimate drain at 1126.2s, so the range
     // this lives in is not hypothetical.
     const drainStart = Date.now();
+    let stallEnded = 0;
+    let lastWaitSaid = 0;
     active.close().finally(() => {
       const secs = ((Date.now() - drainStart) / 1000).toFixed(1);
       // PREFIXED like its two siblings above, and NOT the bare phrase
@@ -1760,12 +1784,14 @@ if (invokedAsScript) {
       // explicit path today so nothing collides — but two components sharing a
       // phrase across two logs is a wrong row that parses cleanly, which is the
       // kind of defect that has no symptom. Renamed before it shipped anywhere.
-      say(process.stderr, `[cache-fix] shutdown: drained clean in ${secs}s of ${budgetMs / 1000}s budget\n`);
+      // "clean" only when nothing was ended, because readers match the phrase unanchored.
+      say(process.stderr, `[cache-fix] shutdown: drained${stallEnded ? "" : " clean"} in ${secs}s of ${budgetMs / 1000}s budget`
+        + (stallEnded ? `, ${stallEnded} ended on the stall test` : "") + `\n`);
       process.exit(handedOff ? 75 : 0);
     });
     // THE BUDGET IS 5 s ONLY WHERE SOMETHING IS WAITING ON OUR EXIT.
     //
-    // The 5 s is right for a SUPERVISED STOP and the measurement behind it is
+    // The 5 s is right for a stop without a holder and the measurement behind it is
     // sound: that path is SERIAL (stop, wait for exit, start), so a longer grace
     // only extends the outage — at 120 s against `DefaultTimeoutStopSec=90s` the
     // stop was SIGKILLed at the cap and restart downtime went 5.0 s -> 53.9 s.
@@ -1781,22 +1807,9 @@ if (invokedAsScript) {
     // every one 100% mid-response, 0 before headers — so every cut was a reply
     // whose headers the client already had and whose body stopped mid-stream.
     //
-    // WHY A LONGER CLOCK AND NOT A DRAIN PREDICATE. `active.close()` cannot
-    // express "nothing is owed" here: measured on 18.20.8 / 20.20.2 / 24.11.1,
-    // one live CONNECT tunnel leaves close() unresolved with liveResponses 0,
-    // and closeIdleConnections() neither frees it nor unblocks close(). A
-    // byte-rate test cannot separate a slow reply from a keepalive either — a
-    // cross-component peer measured content at 490 B/s and heartbeat at 35 B/s
-    // on the same stream. So there is no predicate available that is honest;
-    // what IS available is the fact that nobody is waiting, which turns the
-    // number from an outage budget into a leak bound.
-    //
-    // A lingering predecessor costs RAM and nothing else — it holds no listener
-    // (we released it above) and the successor is serving. The default is 30
-    // minutes because that is well past any reply this proxy relays and still
-    // bounded; CACHE_FIX_DRAIN_MS moves it for an operator who knows their own
-    // traffic. It applies to the handover path ONLY.
-    setTimeout(() => {
+    // Where nothing waits, the budget is no ceiling: only a reply that has stopped moving is cut.
+    const seen = new WeakMap(); // res -> { bytes, at, done }
+    const forceClose = (afterMs, why) => {
       // End the laggards rather than destroying them. `closeAllConnections()`
       // destroys the socket, and the kernel answers RST — measured, a client
       // that had already received every byte still surfaced ECONNRESET and
@@ -1819,6 +1832,7 @@ if (invokedAsScript) {
       // "simplify" the spread away.
       let ended = 0, destroyed = 0;
       for (const res of [...(active.server?._live ?? [])]) {
+        if (seen.get(res)?.done) continue; // the stall test already counted it
         try { if (res.headersSent) { res.end(); ended++; } else { res.destroy(); destroyed++; } } catch {}
       }
       // THE SAME EXIT CODE THE GRACEFUL PATH USES. It exits
@@ -1834,7 +1848,7 @@ if (invokedAsScript) {
       // must not print as "0 connections still held", which is the one reading
       // that would wrongly clear the stop.
       const finish = (held) => {
-        process.stderr.write(forcedCloseLine(ended, destroyed, held, budgetMs));
+        process.stderr.write(forcedCloseLine(ended, destroyed, held, afterMs, why));
         // Then force whatever did not take the FIN. Node >=18.2; package.json
         // engines allows 18.0/18.1, where exiting without forcing is the only
         // option.
@@ -1846,6 +1860,58 @@ if (invokedAsScript) {
       };
       try { active.server.getConnections((err, n) => finish(err ? null : n)); }
       catch { finish(null); }
-    }, budgetMs).unref();
+    };
+    if (!unwaited) {
+      setTimeout(() => forceClose(budgetMs, ""), budgetMs).unref();
+      return;
+    }
+    // Longer than any gap a live reply shows, so silence this long means it has stopped.
+    const stallMs = drainBudgetMs(process.env.CACHE_FIX_DRAIN_STALL_MS, 90_000);
+    const tick = setInterval(() => {
+      const now = Date.now();
+      const live = [...(active.server?._live ?? [])];
+      // Each reply has its own clock, so a moving one cannot keep a stalled one open.
+      for (const res of live) {
+        const n = res.socket?.bytesWritten ?? 0;
+        const rec = seen.get(res);
+        if (!rec) {
+          // Dated from arrival only while nothing has left since, or its age would read as silence.
+          seen.set(res, { bytes: n, at: n === res._bornBytes ? res._bornAt : now });
+          continue;
+        }
+        if (rec.done) continue;
+        if (rec.bytes !== n) { rec.bytes = n; rec.at = now; continue; }
+        if (now - rec.at < stallMs) continue;
+        // Ended by itself but not flushed: end() would cut nothing, and the reply is still owed.
+        if (res.writableEnded) continue;
+        // By bytes on the wire, not headersSent: end() with none delivered is an empty 200 nobody retries.
+        const mid = n > res._bornBytes;
+        let how;
+        try {
+          if (mid) { res.end(); how = "ended"; }
+          else { res.destroy(); how = "destroyed"; }
+        } catch { how = "gone"; }
+        rec.done = true; // end() may never flush, and it must not be ended or counted twice
+        stallEnded++;
+        say(process.stderr, `[cache-fix] shutdown: drain ${how} one connection with no byte written `
+          + `for ${Math.round((now - rec.at) / 1000)}s (${mid ? "mid-response" : "before headers"})\n`);
+      }
+      const elapsed = now - drainStart;
+      if (elapsed < budgetMs) return;
+      const owed = live.filter((r) => !seen.get(r).done);
+      const moving = owed.filter((r) => now - seen.get(r).at < stallMs).length;
+      if (moving) {
+        if (now - lastWaitSaid >= 60_000) {
+          lastWaitSaid = now;
+          say(process.stderr, `[cache-fix] shutdown: still waiting ${Math.round(elapsed / 1000)}s in `
+            + `(budget ${Math.round(budgetMs / 1000)}s): ${moving} of ${owed.length} owed connection(s) still delivering\n`);
+        }
+        return;
+      }
+      clearInterval(tick);
+      // Whole seconds, the form this line's readers match.
+      forceClose(Math.round(elapsed / 1000) * 1000,
+        `, on the BACKSTOP budget: ${stallEnded} ended on the stall test, ${owed.length} response(s) still owed`);
+    }, 1_000).unref();
   };
 }

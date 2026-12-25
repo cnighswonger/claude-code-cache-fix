@@ -217,7 +217,7 @@ describe("shutdown runs once per stop", () => {
     // closing it — also measured, a bail inserted above `let ended` stayed
     // green. Only the callback's opening brace is above everything the body can
     // contain, so that is where the region has to start.
-    const anchor = src.indexOf("setTimeout(() => {", src.indexOf("active.close().finally"));
+    const anchor = src.indexOf("const forceClose = (", src.indexOf("active.close().finally"));
     assert.ok(anchor > 0, "the watchdog callback moved — re-anchor this test");
     const watchdogRegion = src.slice(anchor);
     const assigned = /const code = ([^;]+);/.exec(watchdogRegion)?.[1];
