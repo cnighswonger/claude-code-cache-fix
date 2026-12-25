@@ -2068,7 +2068,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // A hang must FAIL, and fail with the timing named.
         const code = await Promise.race([
           new Promise((r) => second.on("exit", (c) => r(c))),
-          new Promise((r) => setTimeout(() => r("HUNG"), 20_000)),
+          new Promise((r) => setTimeout(() => r("HUNG"), 20_000).unref()),
         ]);
         try { second.kill("SIGKILL"); } catch {}
         assert.equal(code, 0, "a second run-service must exit 0 rather than fail, hang, or fork a rival proxy");
@@ -2111,7 +2111,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       // message there at "close"). "close" waits for the stdio to drain.
       const code = await Promise.race([
         new Promise((r) => p.on("close", (c) => r(c))),
-        new Promise((r) => setTimeout(() => r("HUNG"), 25_000)),
+        new Promise((r) => setTimeout(() => r("HUNG"), 25_000).unref()),
       ]);
       try { p.kill("SIGKILL"); } catch {}
       assert.equal(code, 1,

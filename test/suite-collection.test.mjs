@@ -1165,3 +1165,12 @@ test("the suite derives its parallelism from the machine", () => {
   }
 });
 
+// A race's losing timer, left ref'd, holds the file's process open after its last case.
+test("the held-port file unrefs its HUNG race timers", () => {
+  const src = stripComments(readFileSync(join(testDir, "proxy-held-port.test.mjs"), "utf8"));
+  const timers = [...src.matchAll(/setTimeout\(\(\) => r\("HUNG"\), [\d_]+\)(\.unref\(\))?/g)];
+  assert.ok(timers.length > 0, "no HUNG race timer found, so this guards nothing");
+  const refd = timers.filter((m) => !m[1])
+    .map((m) => `line ${src.slice(0, m.index).split("\n").length}: ${m[0]}`);
+  assert.deepEqual(refd, [], `ref'd race timers: ${refd.join(" | ")}`);
+});
