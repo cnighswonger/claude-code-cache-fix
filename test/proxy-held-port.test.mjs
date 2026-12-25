@@ -969,6 +969,25 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       }
     });
 
+    // lsof exits 1 on any error it hit and still prints the pids it found.
+    it("finds a relay a failed lsof still named, and asks `ps` once for all pids", () => {
+      const src = readFileSync(launcherPath, "utf8");
+      const lifted = [/(?:const couldNotLook = [^\n]*\n)|^/, /const bindAddr = [\s\S]*?const lsofAddr = [^\n]*\n/,
+                      /const PROBE_TIMEOUT_MS = [^\n]*\nfunction probe[\s\S]*?\n}/, /function relaysOn[\s\S]*?\n}/]
+        .map((re) => re.exec(src)?.[0]);
+      assert.ok(lifted.slice(1).every(Boolean), "relaysOn or what it calls moved; this no longer tests it");
+      const asked = [];
+      const exec = (cmd, args) => {
+        if (cmd === "lsof") throw Object.assign(new Error("lsof"), { status: 1, stdout: "4241\n4242\n4243\n" });
+        asked.push(args[args.indexOf("-p") + 1]);
+        return " 4241 node /x/bin/gap-relay.mjs\n 4242 node /x/proxy/server.mjs\n";
+      };
+      const got = Function("execFileSync", "process", `${lifted.join("\n")}\nreturn relaysOn(9901, [4243]);`)(
+        exec, { env: {}, pid: process.pid });
+      assert.deepEqual({ relays: got.relays, failed: got.failed?.status, asked },
+                       { relays: [4241], failed: 1, asked: ["4241,4242"] });
+    });
+
     // The rule that decides "is this incumbent one of ours". Asserted on the
     // REAL argv rather than by spawning a lookalike: the incumbent a deploy
     // meets is launched through the npm-global symlink, so `ps` reports
@@ -1908,7 +1927,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     //     box collides on one file
     //   child told CACHE_FIX_HELD_PORT=0, so its self-heal would respawn on a
     //     DIFFERENT ephemeral port and strand every session on the served one,
-    //     and successorServing("0") can never answer
+    //     and no /health probe can reach port 0
     it("binds an IPv6 address instead of dying on the family", async () => {
       // THE WHOLE IPv6 PATH WAS UNREACHABLE, and everything downstream of it was
       // already written: gap-relay's [::1] self-exclusion, the
