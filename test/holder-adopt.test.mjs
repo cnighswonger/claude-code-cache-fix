@@ -120,14 +120,13 @@ describe("a holder adopting a dead holder's socket", () => {
     // not from the boot. Every look fails until the release is done.
     writeFileSync(join(bin, "lsof"),
       `#!/bin/sh\n[ -e "${bin}/released" ] && exec "${lsof}" "$@"\n[ -e "${bin}/go" ] && exit 2\n` +
-      `: > "${bin}/looking"\nuntil [ -e "${bin}/go" ]; do sleep 0.05; done\nexit 2\n`, { mode: 0o755 });
+      `: > "${bin}/looking"\nuntil [ -e "${bin}/go" ] || ! kill -0 "$PPID" 2>/dev/null; do sleep 0.05; done\nexit 2\n`, { mode: 0o755 });
     // A reply in flight holds the released proxy, and so the holder, for 5 s.
     const open = [];
     const upstream = net.createServer((s) => open.push(s));
     await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
     const h = await adopt(join(scratch, "rel", "bin", "claude-via-proxy.mjs"),
-      { env: { PATH: `${bin}:${process.env.PATH}`, CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
-               CACHE_FIX_PROBE_TIMEOUT_MS: "60000" },
+      { env: { PATH: `${bin}:${process.env.PATH}`, CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}` },
         alongside: [join(scratch, "next", "bin", "gap-relay.mjs")] });
     const [relay] = h.others;
     const until = async (f) => { for (const by = Date.now() + 15_000; !f() && Date.now() < by;) await sleep(50); return f(); };

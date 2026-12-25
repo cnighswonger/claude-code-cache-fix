@@ -1358,9 +1358,8 @@ export function successorServing(port) {
     // NO MATCH IS NOT AN ANSWER — fall through to the lsof branch below.
     // /proc/net/tcp is IPv4-ONLY; an IPv6 listener lives in /proc/net/tcp6, so
     // with CACHE_FIX_PROXY_BIND=::1 (or a proxy on ::) this found nothing and
-    // reported "no successor", and the handover wait burned its full 30s
-    // ceiling every time. Same defect class as the macOS lsof one this branch
-    // pair already fixed: when one instrument is blind, ask the other.
+    // reported "no successor" every time. Same defect class as the macOS lsof
+    // one: when one instrument is blind, ask the other.
     if (!inodes.size) throw new Error("no IPv4 listener on this port; try lsof");
     for (const p of readdirSync("/proc")) {
       if (!/^\d+$/.test(p) || Number(p) === process.pid) continue;
@@ -1373,7 +1372,7 @@ export function successorServing(port) {
         if (m && inodes.has(m[1]) && isProxyPid(p)) return true;
       }
     }
-  } catch { /* no /proc: ask lsof below instead of waiting out the ceiling */ }
+  } catch { /* no /proc: ask lsof below */ }
   // MACS HAVE NO /proc: without an answer here this returns false forever. Two
   // of our three machines are macs, so the Linux-only path was the exception
   // rather than the rule. The launcher already reaches for lsof one file over,
@@ -1394,13 +1393,12 @@ export function successorServing(port) {
     // the one that errs toward "a successor exists" would let a proxy leave an
     // unowned port behind.
     // BOUNDED, for the same reason the launcher's probes are: `lsof` costs what
-    // the process table costs, and this runs on a user's machine. A timeout is
-    // safe here because the catch below already falls back to the ceiling.
+    // the process table costs, and this runs on a user's machine.
     // SIGKILL because a probe wedged on a sick box will not honour SIGTERM.
     //
     // READ ONCE, AT LOAD, like the launcher's PROBE_TIMEOUT_MS — see the const
     // near the top of this file. It was read from process.env on every call,
-    // inside a 100 ms setInterval, while the launcher snapshots at import: the
+    // while the launcher snapshots at import: the
     // same knob then meant two different things in the two layers the moment
     // anything mutated the env mid-run. The two copies of these three values
     // are deliberate (no module is shared between bin/ and proxy/, and one
@@ -1414,7 +1412,7 @@ export function successorServing(port) {
       const pid = Number(line);
       if (Number.isInteger(pid) && pid > 1 && pid !== process.pid && isProxyPid(pid)) return true;
     }
-  } catch { /* lsof absent or nobody listening: the ceiling is the fallback */ }
+  } catch { /* lsof absent or nobody listening */ }
   return false;
 }
 
