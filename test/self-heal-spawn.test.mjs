@@ -28,17 +28,24 @@ const until = async (f, ms = 15_000) => {
 // `deploy`: a reloading holder signals its proxy and exits at once, so the proxy
 // is held busy across both and wakes with the heal tick due and the signal unread.
 // `then` runs against the healed orphan, `successor` as the holder it started.
-async function heal({ stopped, deploy, successor, then }) {
+// `slowBoot`, a scratch directory, holds the boot open until the holder is
+// killed and the orphan has healed.
+async function heal({ stopped, deploy, successor, slowBoot, then }) {
   const sock = net.createServer();
   await new Promise((r) => sock.listen(0, "127.0.0.1", r));
   const open = [];
   const upstream = net.createServer((s) => open.push(s));   // accepts, never replies
   await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+  const gate = slowBoot && join(slowBoot, "gate");
+  if (slowBoot) writeFileSync(join(slowBoot, "slow.mjs"), `import { existsSync } from "node:fs";
+process.stderr.write("BOOTING\\n");
+while (!existsSync(${JSON.stringify(gate)})) await new Promise((r) => setTimeout(r, 10));`);
   const env = { ...process.env, SPY_SERVER: join(root, "proxy", "server.mjs"),
     NODE_OPTIONS: `--require ${join(root, "test", "fixtures", "spawn-spy.cjs")}`,
     CACHE_FIX_PROXY_PORT: "0", CACHE_FIX_HELD_PORT: String(sock.address().port), LISTEN_FDS: "1",
     CACHE_FIX_SELF_HEAL_MS: "50", CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
-    ...(deploy && { SPY_BUSY: "1" }), ...(successor && { SPY_SUCCESSOR: successor }) };
+    ...(deploy && { SPY_BUSY: "1" }), ...(successor && { SPY_SUCCESSOR: successor }),
+    ...(slowBoot && { CACHE_FIX_EXTENSIONS_DIR: slowBoot }) };
   for (const k of [...HOP_ENV, "LISTEN_PID", "CACHE_FIX_SELF_HEAL"]) delete env[k];
   const holder = spawn(process.execPath, ["-e", HOLDER], { env, stdio: ["ignore", "pipe", "pipe", sock._handle.fd] });
   sock.close();   // the proxy and holder keep the listening socket; this copy must not accept
@@ -46,7 +53,8 @@ async function heal({ stopped, deploy, successor, then }) {
   holder.stdout.on("data", (d) => { out += d; });
   holder.stderr.on("data", (d) => { err += d; });
   try {
-    assert.ok(await until(() => /proxy listening on/.test(out)), `the proxy never came up: ${out}${err}`);
+    assert.ok(await until(() => slowBoot ? /^BOOTING/m.test(err) : /proxy listening on/.test(out)),
+      `the proxy never came up: ${out}${err}`);
     kid = Number(/kid (\d+)/.exec(out)[1]);
     if (stopped) {
       req = http.request({ host: "127.0.0.1", port: env.CACHE_FIX_HELD_PORT, method: "POST", path: "/v1/messages",
@@ -66,6 +74,8 @@ async function heal({ stopped, deploy, successor, then }) {
     } else {
       holder.kill("SIGKILL");
       assert.ok(await until(() => /^SPAWN /m.test(err)), `the orphan never healed: ${err}`);
+      // At once: a request sent at the heal waits one second for its answer.
+      if (slowBoot) writeFileSync(gate, "");
     }
     await new Promise((r) => setTimeout(r, 500));
     await then?.({ kid, port: Number(env.CACHE_FIX_HELD_PORT), out: () => out, err: () => err });
@@ -148,6 +158,19 @@ describe("an orphaned proxy's self-heal spawn", () => {
       assert.ok(await until(() => /releasing the listening socket/.test(out())), "premise: the orphan never stopped");
       assert.doesNotMatch(out(), /handed off/, "the orphan started a proxy beside the new holder's");
     } });
+  });
+
+  // Nobody else has answered yet, so it has nothing to leave for.
+  it("does not leave on its own answer when the holder dies during its boot", async () => {
+    const slowBoot = mkdtempSync(join(tmpdir(), "ccf-slow-boot-"));
+    try {
+      await heal({ slowBoot, then: async ({ port, out, err }) => {
+        assert.ok(await until(() => /proxy listening on/.test(out())), `the boot never finished: ${err()}`);
+        await new Promise((r) => setTimeout(r, 1_500));
+        assert.doesNotMatch(out(), /releasing the listening socket/, "the orphan took its own answer for a successor's");
+        assert.equal(await ask(port), 200, "nobody answered the port");
+      } });
+    } finally { rmSync(slowBoot, { recursive: true, force: true }); }
   });
 
   // The deploy's SIGHUP hands the socket to a live successor: a heal here

@@ -1927,7 +1927,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     //     box collides on one file
     //   child told CACHE_FIX_HELD_PORT=0, so its self-heal would respawn on a
     //     DIFFERENT ephemeral port and strand every session on the served one,
-    //     and successorServing("0") can never answer
+    //     and no /health probe can reach port 0
     it("binds an IPv6 address instead of dying on the family", async () => {
       // THE WHOLE IPv6 PATH WAS UNREACHABLE, and everything downstream of it was
       // already written: gap-relay's [::1] self-exclusion, the

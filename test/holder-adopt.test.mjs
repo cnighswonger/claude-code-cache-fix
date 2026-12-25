@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -124,7 +124,7 @@ describe("a holder adopting a dead holder's socket", () => {
     const lsof = execFileSync("sh", ["-c", "command -v lsof"], { encoding: "utf8" }).trim();
     // Fails until the release is done, so no look can succeed before it.
     writeFileSync(join(bin, "lsof"),
-      `#!/bin/sh\n[ -e "${bin}/released" ] || { : > "${bin}/failed"; exit 2; }\nexec "${lsof}" "$@"\n`, { mode: 0o755 });
+      `#!/bin/sh\n[ -e "${bin}/released" ] && exec "${lsof}" "$@"\n[ -e "${bin}/failed" ] || : > "${bin}/failed"\nexit 2\n`, { mode: 0o755 });
     // A reply in flight holds the released proxy, and so the holder, for 5 s.
     const open = [];
     const upstream = net.createServer((s) => open.push(s));
@@ -148,7 +148,10 @@ describe("a holder adopting a dead holder's socket", () => {
       writeFileSync(join(bin, "released"), "");
       const freed = Date.now();
       assert.ok(await until(() => h.holder.exitCode !== null || h.holder.signalCode), "premise: the holder never left");
-      assert.ok(Date.now() - freed > 2_500, "premise: the holder left before the look was repeated");
+      // Looks are due 1, 3 and 7 s after the first; a late release misses them all.
+      const first = statSync(join(bin, "failed")).mtimeMs, left = Date.now() - 500;
+      assert.ok([1, 3, 7].some((s) => first + s * 1_000 > freed && first + s * 1_000 < left),
+        "premise: no repeated look fell while the released holder stayed");
       await sleep(300);
       assert.equal(relay.signalCode ?? relay.exitCode, null, "a released holder signalled a relay on the port");
     } finally {

@@ -523,11 +523,10 @@ describe("holder handover (SIGUSR2)", () => {
       }
     }
   });
-  // THE SELF-HEAL'S EXIT CONDITION MUST WORK WITHOUT /proc. successorServing()
-  // read /proc/net/tcp and nothing else, so on a mac it answered "no successor"
-  // forever and the outgoing proxy waited out its whole 30s ceiling instead of
-  // leaving once the replacement served. Two of our three machines are macs, so
-  // the Linux-only path was the exception, not the rule.
+  // successorServing() must work without /proc. It read /proc/net/tcp and
+  // nothing else, so on a mac it answered "no successor" forever. The self-heal
+  // no longer exits on it (it asks /health). Two of our three machines are
+  // macs, so the Linux-only path was the exception, not the rule.
   //
   // Driven through the REAL export rather than a stand-in, and with /proc made
   // unreadable on purpose, so the case exercises the fallback on Linux too —

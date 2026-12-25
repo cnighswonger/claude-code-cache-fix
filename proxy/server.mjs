@@ -1425,10 +1425,12 @@ export function successorServing(port) {
 // Whether a proxy other than us answers on the port. We accept on the same
 // socket, so an answer on a connection our server took is our own.
 function otherProxyAnswers(server, port) {
+  // Still booting: with no server to watch, our own answer would pass for another's.
+  if (!server) return false;
   return new Promise((resolve) => {
     const taken = new Set();
     const note = (s) => taken.add(s.remotePort);
-    server?.on("connection", note);
+    server.on("connection", note);
     // A wildcard bind is dialled at its loopback.
     const host = { "0.0.0.0": "127.0.0.1", "::": "::1" }[config.bind] || config.bind;
     let answered = false;
@@ -1442,7 +1444,7 @@ function otherProxyAnswers(server, port) {
       });
     }).on("timeout", function () { this.destroy(); })
       .on("error", () => {})
-      .on("close", () => { server?.off("connection", note); resolve(answered); });
+      .on("close", () => { server.off("connection", note); resolve(answered); });
   });
 }
 
