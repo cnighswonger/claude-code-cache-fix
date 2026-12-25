@@ -1,4 +1,5 @@
 import http from "node:http";
+import net from "node:net";
 import { createHash } from "node:crypto";
 import https from "node:https";
 import { pathToFileURL, URL } from "node:url";
@@ -640,17 +641,16 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000) {
 // corroboration was withdrawn as unverifiable, so nothing here rests on it —
 // the reproduction above is this proxy's own.
 //
-// An IDLE keep-alive is not affected — node closes those itself at close(),
-// measured on 18.20.8 / 20.20.2 / 24.11.1 / 25.8.0 / 26.5.1. The exposure is
-// exactly the connection that was BUSY when the drain began, which on every
-// one of those majors goes on to serve another request. That is node's
-// behaviour, not ours, so a test asserts it rather than a comment claiming it
-// — see "relies on node closing idle keep-alives at close()".
+// An idle keep-alive is not affected: `srv._sweepIdle()` closes it. The exposure
+// is the connection that was busy when the drain began, which node goes on
+// serving.
 export function createProxyServer() {
   const live = new Set();
+  const parked = new Map(); // socket -> bytesRead when its last reply finished
   const srv = http.createServer((req, res) => {
     live.add(res);
     res.on("close", () => live.delete(res));
+    res.on("finish", () => parked.set(req.socket, req.socket.bytesRead));
     // BEFORE the handler, so a writeHead() that names its own headers keeps this
     // one — setHeader values survive writeHead unless writeHead repeats the name.
     // The in-flight reply still finishes normally; this only stops the NEXT
@@ -731,6 +731,15 @@ export function createProxyServer() {
   // shutdown() the moment it begins.
   srv._live = live;
   srv._draining = false;
+  srv.on("connection", (s) => s.once("close", () => parked.delete(s)));
+  // http's close() also sweeps, and takes a reply still flushing and, on Node 26,
+  // a connection yet to send its first request.
+  srv._unbind = net.Server.prototype.close.bind(srv);
+  srv._sweepIdle = () => {
+    const busy = new Set([...live].map((res) => res.req.socket));
+    // A socket that has read since its last reply has begun its next request.
+    for (const [s, read] of parked) if (!busy.has(s) && s.bytesRead === read) s.destroy();
+  };
   return srv;
 }
 
@@ -1137,17 +1146,9 @@ export async function startProxy(options = {}) {
         // rejection; only the process.exit() inside .finally() beat the
         // unhandled-rejection report to it. Both callbacks fire on the same
         // 'close' event, after the drain, so resolving is the true answer.
-        server.close((err) => (err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve()));
-        // NODE 18 DOES NOT DO THIS FOR US, and ba2375b silently assumed it did.
-        // From 19 on, close() closes idle keep-alives itself; 18.20.8 does not —
-        // measured, close never fires where 20.20.2 and 24.11.1 report 1-2 ms.
-        // Three consequences and all of them are on 18: the quiet client never
-        // gets `Connection: close` (that header rides a request it will never
-        // send), its socket keeps this promise unresolved, and the handover then
-        // spends its ENTIRE budget — 30 minutes of a client pinned to a proxy
-        // that has stopped being the front door. Optional-call because engines
-        // is ">=18" and closeIdleConnections landed in 18.2.
-        server.closeIdleConnections?.();
+        server._unbind((err) => (err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve()));
+        // Or a quiet keep-alive holds this promise for the whole drain budget.
+        server._sweepIdle();
       }),
   };
 }
@@ -1732,7 +1733,7 @@ if (invokedAsScript) {
         process.stderr.write(`[cache-fix] successor spawn failed (${err?.code || err?.message})\n`);
       }
     }
-    active.server.close?.();
+    active.server._unbind();
     // SAY WHO STARTED THE SUCCESSOR. The holder reads this line as "reclaim the
     // port and spawn", so a proxy that already spawned must say so or the two
     // of us put two proxies on one socket — measured, one extra per deploy:

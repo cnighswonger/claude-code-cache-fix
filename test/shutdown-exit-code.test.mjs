@@ -606,4 +606,108 @@ describe("SIGTERM exit code", () => {
     }
   });
 
+  it("delivers a finished-but-unflushed reply instead of severing it and calling it clean", async () => {
+    // Node's close() counts a reply as idle once end() is called, even with its bytes still queued.
+    const SIZE = 16 * 1024 * 1024;
+    const upstream = http.createServer((q, r) => {
+      q.resume();
+      r.writeHead(200, { "content-length": String(SIZE) });
+      r.end(Buffer.alloc(SIZE, 0x61));
+    });
+    await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+    const { proc, port, stderr } = startProxy({
+      CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
+    });
+    const GET = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    const body = JSON.stringify({ model: "x", messages: [] });
+    const slow = new net.Socket();
+    const idle = new net.Socket();
+    for (const s of [slow, idle]) s.on("error", () => {});
+    try {
+      const p = await port;
+      let head = "", got = -1;
+      const slowClosed = new Promise((r) => slow.once("close", r));
+      // The reply is not streamed, so its headers arriving means end() has been called.
+      const ended = new Promise((resolve) => slow.on("data", (d) => {
+        if (got >= 0) got += d.length;
+        else {
+          head += d.toString("latin1");
+          const m = head.match(/content-length: 16777216[\s\S]*?\r\n\r\n/i);
+          if (!m) return;
+          got = head.length - m.index - m[0].length;
+          slow.pause();
+          resolve();
+        }
+        if (got >= SIZE) slow.destroy();
+      }));
+      // Pipelined behind /health: the slow reply is the second on a kept connection.
+      slow.connect(p, "127.0.0.1", () => slow.write(
+        `${GET}POST /v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: ${body.length}\r\n\r\n${body}`));
+      await withDeadline(ended, 5_000, proc, "the slow reply never started");
+
+      const idleClosed = new Promise((r) => idle.once("close", r));
+      await new Promise((r) => {
+        idle.once("data", r);
+        idle.connect(p, "127.0.0.1", () => idle.write(GET));
+      });
+      const exited = new Promise((r) => proc.once("close", r));
+      proc.kill("SIGTERM");
+      await withDeadline(idleClosed, 2_000, proc, "the stop left an idle keep-alive open beside a slow reply");
+      slow.resume();
+      await withDeadline(slowClosed, 5_000, proc, "the slow reply never ended");
+
+      assert.equal(got, SIZE,
+        `the stop severed a finished-but-unflushed reply: ${got} of ${SIZE} bytes. STDERR:\n${stderr()}`);
+      assert.equal(await withDeadline(exited, 30_000, proc, "the proxy never exited"), 0);
+      assert.match(stderr(), /drained clean/);
+    } finally {
+      slow.destroy();
+      idle.destroy();
+      try { proc.kill("SIGKILL"); } catch {}
+      upstream.close();
+    }
+  });
+
+  it("sweeps an idle keep-alive but spares a connection that has not sent a request yet, and serves it", async () => {
+    // Node 26's own sweep takes a connection that has not sent its first request. A
+    // keep-alive midway through its next one is the other side, which no sweep may take.
+    const { proc, port } = startProxy();
+    const p = await port;
+    const GET = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+    const open = async () => {
+      const s = net.connect(p, "127.0.0.1");
+      s.on("error", () => {});
+      const closed = new Promise((r) => s.once("close", r));
+      await new Promise((r) => s.once("connect", r));
+      return { s, closed };
+    };
+    const ask = ({ s, closed }, wire = GET) => {
+      const reply = new Promise((r) => s.once("data", (d) => r(String(d))));
+      s.write(wire);
+      return withDeadline(Promise.race([reply, closed.then(() => "")]), 4_000, proc, "no reply");
+    };
+    const fresh = await open();
+    const kept = await open();
+    const half = await open();
+    try {
+      // Opened after `fresh`, so its reply means `fresh` was accepted too.
+      assert.match(await ask(kept), /^HTTP\/1\.1 200/);
+      assert.match(await ask(half), /^HTTP\/1\.1 200/);
+      half.s.write(GET.slice(0, -2));
+      // A round trip after that write: the proxy has read the half request.
+      assert.match(await ask(kept), /^HTTP\/1\.1 200/);
+      const exited = new Promise((r) => proc.once("close", r));
+      proc.kill("SIGTERM");
+      await withDeadline(kept.closed, 2_000, proc, "a stop left an idle keep-alive open");
+      assert.match(await ask(fresh), /^HTTP\/1\.1 200/,
+        "the stop closed a connection that had not sent a request yet");
+      assert.match(await ask(half, "\r\n"), /^HTTP\/1\.1 200/,
+        "the stop closed a keep-alive that was midway through its next request");
+      assert.equal(await withDeadline(exited, 30_000, proc, "the proxy never exited"), 0);
+    } finally {
+      for (const c of [fresh, kept, half]) c.s.destroy();
+      try { proc.kill("SIGKILL"); } catch {}
+    }
+  });
+
 });
