@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HOP_ENV, cmdOf, listeners, onPort } from "./proc-helpers.mjs";
+import { HOP_ENV, cmdOf, listeners, reapPort, sweepPort } from "./proc-helpers.mjs";
 
 // A holder killed outright (OOM, kill -9) forwards no signal: its proxy is
 // orphaned mid-reply and heals into a new holder.
@@ -20,16 +20,9 @@ const until = async (fn, ms) => {
   return false;
 };
 
-// The healed lineage is nobody's child, so it is found by port. Holders first,
-// so nothing respawns what is killed after them.
+// The healed lineage is nobody's child, so it is found by port.
 const ports = new Set();
-const sweep = (port) => {
-  const holds = (p) => /run-service/.test(cmdOf(p));
-  for (const p of onPort(port).sort((a, b) => holds(b) - holds(a))) {
-    try { process.kill(Number(p), "SIGKILL"); } catch { }
-  }
-};
-process.on("exit", () => ports.forEach(sweep));
+process.on("exit", () => ports.forEach(sweepPort));
 
 // /v1/messages streams until `origin.finish`; anything else answers at once.
 async function startOrigin() {
@@ -83,13 +76,13 @@ async function killHolder({ holder, port, orphan }) {
   }, 25_000), "premise: the orphan never handed over to a successor's proxy");
 }
 
-function cleanup(h, origin) {
+async function cleanup(h, origin) {
   origin.closeAllConnections();
   origin.close();
   if (!h) return;
   try { h.holder.kill("SIGKILL"); } catch { }
   h.holder.stderr.destroy();
-  sweep(h.port);
+  await reapPort(h.port, ports);
 }
 
 describe("an orphaned proxy's reply in flight", () => {
@@ -118,7 +111,7 @@ describe("an orphaned proxy's reply in flight", () => {
       assert.match(body, /data: end/, "the reply never reached its end");
     } finally {
       req?.destroy();
-      cleanup(h, origin);
+      await cleanup(h, origin);
     }
   });
 
@@ -150,7 +143,7 @@ describe("an orphaned proxy's reply in flight", () => {
       assert.equal(got.split("\r\n")[0], "HTTP/1.1 200 OK", "the draining proxy stopped relaying the tunnel's other paths");
     } finally {
       tunnel?.destroy();
-      cleanup(h, origin);
+      await cleanup(h, origin);
       rmSync(ca, { recursive: true, force: true });
     }
   });

@@ -1384,8 +1384,8 @@ export function successorServing(port) {
     // BY PORT, like the /proc branch above — not by 127.0.0.1. The two branches
     // answered the same question differently: /proc matches on the port alone
     // (f[1] ends with :hexport, any local address), while this one pinned the
-    // loopback literal. So on a mac — the only platform that reaches this
-    // branch, and two of our three machines, a proxy bound anywhere else
+    // loopback literal. So on a mac (the only platform that reaches this
+    // branch, and two of our three machines) a proxy bound anywhere else
     // matched nothing and successorServing() returned false forever.
     //
     // Matching /proc, rather than teaching /proc the address: a wildcard

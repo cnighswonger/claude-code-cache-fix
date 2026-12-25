@@ -7,7 +7,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
-import { HOP_ENV, cmdOf, onPort } from "./proc-helpers.mjs";
+import { HOP_ENV, cmdOf, reapPort, sweepPort } from "./proc-helpers.mjs";
 
 // A holder started the way a handover starts one (listening socket on fd 3),
 // which then retires the dead holder's standby relay.
@@ -24,7 +24,7 @@ const spawned = [], ports = new Set();
 const track = (p) => { spawned.push(p); return p; };
 process.on("exit", () => {
   for (const p of spawned) if (p.exitCode === null && p.signalCode === null) { try { p.kill("SIGKILL"); } catch { } }
-  for (const port of ports) for (const p of onPort(port)) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
+  ports.forEach(sweepPort);
 });
 
 // `script` is a symlink to the launcher, so the scan reads that command line.
@@ -50,13 +50,7 @@ async function adopt(script, { env: extra = {}, alongside = [] } = {}) {
 // Holder first, so nothing respawns what is reaped after it.
 async function reap({ holder, port, others }) {
   for (const p of [holder, ...others]) { try { p.kill("SIGKILL"); } catch { } }
-  for (let i = 0; i < 3; i++) {
-    const left = onPort(port);
-    if (!left.length) break;
-    for (const p of left) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
-    await sleep(300);
-  }
-  ports.delete(port);   // freed: the exit hook sweeps only ports whose case aborted before here
+  await reapPort(port, ports);
 }
 
 const health = (port) => new Promise((r) => {

@@ -124,3 +124,19 @@ export const HOP_ENV = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"
 // file's readiness assertion times out on the CPU and ports they hold. See
 // ours() for the mechanism and the two markers it reads.
 export const onPort = (port) => [...new Set([...listeners(port), ...ours(port)])];
+
+// Holders first, so nothing respawns what is killed after them.
+export function sweepPort(port) {
+  const holds = (p) => /run-service/.test(cmdOf(p));
+  const found = onPort(port).sort((a, b) => holds(b) - holds(a));
+  for (const p of found) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
+  return found.length;
+}
+
+// Forgets the port once a look finds nothing: a sweep at the file's exit would
+// signal whoever holds that number by then.
+export async function reapPort(port, ports) {
+  for (let i = 0; i < 3; i++, await new Promise((r) => setTimeout(r, 300))) {
+    if (!sweepPort(port)) return ports.delete(port);
+  }
+}
