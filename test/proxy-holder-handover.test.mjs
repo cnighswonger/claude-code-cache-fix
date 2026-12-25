@@ -38,11 +38,43 @@ const probe = (port) => new Promise((res) => {
                      // this address answers 503 on purpose, and a fixture that
                      // took any response for "the proxy is up" started measuring
                      // 1.3s before one existed.
-                     (s) => { s.resume(); s.on("end", () => res(s.statusCode === 200 ? "ok" : `ERR:${s.statusCode}`)); });
+                     // A reply cut after its headers gets only 'close'.
+                     (s) => { s.resume(); s.on("end", () => res(s.statusCode === 200 ? "ok" : `ERR:${s.statusCode}`));
+                              s.on("close", () => res("ERR:ECONNRESET")); });
   r.on("error", (e) => res(`ERR:${e.code}`));
   // The timeout must RESOLVE, not merely fire: an unhandled one leaves the
   // request hanging and the sampler stalls on it forever.
   r.on("timeout", () => { r.destroy(); res("ERR:ETIMEDOUT"); });
+});
+
+// The wait for the 200 after a self-heal. supervised() turns true once the new
+// holder's proxy or gap relay LISTENS (the holder's own handle is bound and
+// never listens). Before that the port may refuse, after it never. The gap relay
+// answers 503 on purpose until the proxy takes the port, so that alone is waited
+// past. A refusal, reset or timeout is returned at once and fails the case: from
+// supervised() on, 10 self-heals at load 108 to 233 gave 6,083 probes and every
+// one was a 200.
+async function past503(get, budgetMs) {
+  const until = Date.now() + budgetMs;
+  let after = await get();
+  while (after === "ERR:503" && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 200));
+    after = await get();
+  }
+  return after;
+}
+
+describe("the wait for the 200 after a self-heal", () => {
+  it("goes past the relay's 503 and stops at a refusal or a cut reply", async () => {
+    const scripted = (...answers) => async () => answers.shift();
+    assert.equal(await past503(scripted("ERR:503", "ok"), 5_000), "ok");
+    assert.equal(await past503(scripted("ERR:ECONNREFUSED", "ok"), 5_000), "ERR:ECONNREFUSED",
+      "a port that refused and then served passed for one that survived");
+    const half = http.createServer((q, r) => { r.writeHead(200, { "content-length": 10 }); r.write("ok", () => r.destroy()); });
+    await new Promise((r) => half.listen(0, "127.0.0.1", r));
+    try { assert.equal(await probe(half.address().port), "ERR:ECONNRESET", "a cut reply left the probe pending"); }
+    finally { half.close(); }
+  });
 });
 
 // SIGHUP and SIGUSR2 are a pair, and the difference is who ends up holding the
@@ -258,7 +290,8 @@ describe("holder handover (SIGUSR2)", () => {
       assert.ok(ok,
         "the port is served but nothing supervises it — a handover successor skipped the " +
         "self-heal, so this lineage can never put a holder back and the next crash is an outage");
-      assert.equal(await probe(port), "ok", "the port did not survive losing its holder");
+      assert.equal(await past503(() => probe(port), 15_000), "ok",
+        "the port did not survive losing its holder");
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
       for (let i = 0; i < 6; i++) {

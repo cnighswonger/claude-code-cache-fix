@@ -11,7 +11,7 @@ import { tmpdir, availableParallelism } from "node:os";
 import { join, dirname } from "node:path";
 
 import { sourceFingerprintSync } from "../proxy/source-fingerprint.mjs";
-import { HOP_ENV, OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
+import { DEAD_HOP, HOP_ENV, OURS, cmdOf, freePort as takePort, hit, listeners, onPort, triesWithin, verdict } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
 
@@ -45,6 +45,10 @@ const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", 
 // them, so the body is tested before the code.
 const OUTAGE = { REFUSED: "refused", RESET: "reset", DEGRADED: "degraded" };
 function classify(body) {
+  // A BOUNDARY GUARD, NOT A LIVE PATH: every caller now hands this a string. Kept
+  // because this is a shared helper with a history of differently shaped probes,
+  // and the answer to one is "that was a reply, not an outage", not a TypeError.
+  if (typeof body !== "string") return null;
   if (!body.startsWith("ERR:")) return null;
   if (/"carrying"\s*:\s*"gap-relay"/.test(body)) return null;
   if (/"status"\s*:\s*"degraded"/.test(body)) return OUTAGE.DEGRADED;
@@ -121,9 +125,115 @@ async function freePort() {
 // booted two real proxies at once. Identical on any box with 4+ cores, which is
 // why it survived every local run. Arithmetic, not a CI fix: it was proposed as
 // one and suite-collection.test.mjs records that hypothesis REJECTED.
-const CONCURRENCY = Math.max(1, Math.floor(availableParallelism() / 2));
+//
+// CAPPED AT 4 TOO: the cases share one event loop and block it with synchronous
+// pgrep/ps/lsof, so at 24 the file alone went red by starving itself (not at 8 or 4).
+const CONCURRENCY = Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)));
+
+// For the restart, holder-heal and first-boot waits (not every wait here).
+// Measured with 24 cases at once on 48 cores at load 82 to 158: served 11 to
+// 41 s after the kill, supervised by 49 s, so shorter waits ran out while the
+// product was still recovering. A wait that succeeds ends at once.
+const RECOVERY_MS = 120_000;
+
+// 200 OR IT IS NOT THE PROXY. The gap relay answers /health too, with a 503
+// and a JSON body of its own, so a readiness loop that took any body finished
+// against the relay that covers a cold start — measured, six cases in this
+// file went red on `JSON.parse(body).status` being undefined, and which ones
+// depended on the race.
+//
+// THE BODY RIDES ALONG ON A FAILURE, because 503 has two authors and the
+// status line cannot tell them apart: the relay says {"carrying":"gap-relay"}
+// and a degraded proxy says {"status":"degraded","failed_extensions":[...]}.
+// Measured on CI run 31137828018 (node 18 only): "cut 6 connection(s) ...
+// ERR:503" named neither, and the case reproduces on no local run — 9 of 9
+// green, 8 of them under saturating load.
+const healthOf = (port) => new Promise((res) => {
+  const q = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 8_000 }, (r) => {
+    let b = ""; r.on("data", (d) => (b += d));
+    r.on("end", () => res(r.statusCode === 200 ? b : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
+    r.on("close", () => res("ERR:ECONNRESET"));
+  });
+  q.on("error", (e) => res(`ERR:${e.code}`));
+  // A listener that never answers must RESOLVE this, not hang it.
+  q.on("timeout", () => { q.destroy(); res("ERR:ETIMEDOUT"); });
+});
+
+// Boot: probes until something answers 200, which has to be the proxy.
+async function assertServes(get, never) {
+  const until = Date.now() + RECOVERY_MS;
+  let body = await get();
+  while (body.startsWith("ERR:") && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 20));
+    body = await get();
+  }
+  assert.ok(!body.startsWith("ERR:"), `${never}: ${body}`);
+  assert.equal(JSON.parse(body).status, "ok", never);
+}
+
+// Probes until the port serves again, keeping every failure that is a cut.
+async function untilServed(get) {
+  const cut = [];
+  let served = false;
+  const until = Date.now() + RECOVERY_MS;
+  while (!served && Date.now() < until) {
+    const b = await get();
+    if (b.startsWith("ERR:")) { if (classify(b)) cut.push(b); }
+    else served = JSON.parse(b).status === "ok";
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  return { served, cut };
+}
+
+describe("classify's input contract", () => {
+  // THE MISMATCH THAT SHIPPED. `classify` keys on an `ERR:` prefix, and one of
+  // its four callers was fed a probe that resolved a bare status NUMBER and a
+  // bare errno STRING. Every classification came back null, so the refusal
+  // count in a case named for counting refusals was provably zero -- and the
+  // only signal was a TypeError, which a `typeof` guard then removed.
+  //
+  // Asserted as a CONTRACT rather than through the outage case, because that
+  // case bounds refusals at <= 2 and cannot go red until three real ones
+  // arrive. Nothing about the shape disagreement needs an outage to observe.
+  it("classifies the ERR: shapes a probe emits, and nothing else", () => {
+    for (const [body, want] of [
+      ["ERR:ECONNREFUSED", OUTAGE.REFUSED],
+      ["ERR:ETIMEDOUT", OUTAGE.REFUSED],
+      ["ERR:ECONNRESET", OUTAGE.RESET],
+      ["ERR:503 {}", OUTAGE.RESET],
+    ]) assert.equal(classify(body), want, `classify(${body})`);
+
+    // THE OTHER HALF, and the one that was actually broken: an unprefixed
+    // value is not classifiable, so a probe resolving one silently empties
+    // every count taken from it.
+    for (const bare of ["ECONNREFUSED", "ETIMEDOUT", "ECONNRESET"])
+      assert.equal(classify(bare), null,
+        `classify(${bare}) must be null -- a probe resolving a bare errno ` +
+        `makes every outage count zero, which reads as "no outages"`);
+  });
+
+  // A DEGRADED BODY IS NOT AN OUTAGE, and it is 503 like a real one -- the
+  // control that keeps the case above from passing on a classify that returned
+  // a truthy value for everything.
+  it("does not count the gap relay's deliberate 503 as an outage", () => {
+    assert.equal(classify('ERR:503 {"carrying":"gap-relay"}'), null);
+    assert.equal(classify('ERR:503 {"status":"degraded"}'), OUTAGE.DEGRADED);
+  });
+});
 
 describe("held port (CACHE_FIX_HOLD_PORT)", { concurrency: CONCURRENCY }, () => {
+
+  // A PROBE ONCE ANSWERED WITH A BARE NUMBER. The forced-kill case's probe
+  // resolved a bare statusCode, its caller handed everything but 200 to classify(), and CI on
+  // Node 22 died with `body.startsWith is not a function`. The probes resolve
+  // strings now; a reply of any other shape is still not an outage.
+  it("classify survives a probe that answers with a status code", () => {
+    assert.equal(classify(502), null, "a status code is a reply, not an outage");
+    assert.equal(classify(200), null);
+    assert.equal(classify("ERR:ECONNREFUSED"), OUTAGE.REFUSED);
+    assert.equal(classify("ECONNRESET"), null, "no ERR: prefix means it is not ours to classify");
+  });
+
 // The default is declared in proxy/config.mjs and repeated in the launcher.
 // If they drift, an unset CACHE_FIX_PROXY_PORT binds one port while callers
 // dial the other.
@@ -155,8 +265,8 @@ it("holds the same default port the proxy would bind, and only when unset", () =
 // held-port tests need all three; `get` answers "ERR:<code> <body>" rather than
 // throwing so a caller can count failures instead of catching them — and the
 // body is what names which of /health's two 503 authors replied.
-async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
-  const port = await freePort();          // a real number: the holder owns the ADVERTISED port
+async function withHeldPort(fn, { subcommand = "server", extraEnv = {}, port: taken } = {}, tries = 3) {
+  const port = taken ?? await freePort();          // a real number: the holder owns the ADVERTISED port
   // Self-heal OFF by default. A proxy whose holder was SIGKILLed spawns a
   // REPLACEMENT holder about a second later, and nothing in a test tracks that
   // grandchild — measured, three leaked per run of this file, reparented to
@@ -179,24 +289,14 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
                        CACHE_FIX_EXIT_WITH_PARENT: "1", ...extraEnv });
   const launcher = spawn(process.execPath, [launcherPath, subcommand], { env, stdio: ["ignore", "pipe", "pipe"] });
   const exited = new Promise((r) => launcher.on("exit", () => r(true)));
-  // 200 OR IT IS NOT THE PROXY. The gap relay answers /health too, with a 503
-  // and a JSON body of its own, so a readiness loop that took any body finished
-  // against the relay that covers a cold start — measured, six cases in this
-  // file went red on `JSON.parse(body).status` being undefined, and which ones
-  // depended on the race.
-  //
-  // THE BODY RIDES ALONG ON A FAILURE, because 503 has two authors and the
-  // status line cannot tell them apart: the relay says {"carrying":"gap-relay"}
-  // and a degraded proxy says {"status":"degraded","failed_extensions":[...]}.
-  // Measured on CI run 31137828018 (node 18 only): "cut 6 connection(s) ...
-  // ERR:503" named neither, and the case reproduces on no local run — 9 of 9
-  // green, 8 of them under saturating load.
-  const get = () => new Promise((res) => {
-    http.get({ host: "127.0.0.1", port, path: "/health", timeout: 8_000 }, (r) => {
-      let b = ""; r.on("data", (d) => (b += d));
-      r.on("end", () => res(r.statusCode === 200 ? b : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
-    }).on("error", (e) => res(`ERR:${e.code}`));
-  });
+  const closed = new Promise((r) => launcher.on("close", r));
+  // WHAT THE LAUNCHER SAID, so a start that fails can name it: the fixture used
+  // to read neither pipe, and a readiness failure then said "ERR:ECONNREFUSED"
+  // for a launcher that had printed exactly why it stopped.
+  let said = "", warned = "";
+  launcher.stdout.on("data", (d) => (said = (said + d).slice(-2_000)));
+  launcher.stderr.on("data", (d) => (warned = (warned + d).slice(-2_000)));
+  const get = () => healthOf(port);
   // pgrep, never a pid arithmetic shortcut: `process.kill(0, ...)` signals the
   // caller's whole process group — the test runner included — and Number("")
   // and Number(undefined) are both 0.
@@ -214,12 +314,38 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
     assert.ok(pid, "no proxy child to kill, so nothing was restarted");
     process.kill(pid, "SIGKILL");
   };
+  // UP IS AN EVENT, NOT A 20 s WAIT. The launcher says "proxy listening on" and
+  // /health then answers 200; a launcher that EXITS first is never going to, so
+  // that fails at once with what it printed. Only a launcher that stays up and
+  // silent runs into the outer bound, and its message carries the last body.
+  // CI run 37414320731 (node 18): a bare "Unexpected token E in JSON" after
+  // 20 s, the ERR body thrown away by JSON.parse and the launcher's stderr unread.
+  let busy = false;
   try {
-    const up = Date.now() + 20_000;
-    let body = await get();
-    while (body.startsWith("ERR:") && Date.now() < up) body = await get();
-    assert.equal(JSON.parse(body).status, "ok", "the held port never came up");
-    await fn({ get, killProxy, proxyPid, launcher, exited, port });
+    const by = Date.now() + RECOVERY_MS;
+    for (;;) {
+      const r = await Promise.race([get(), exited.then(() => null)]);
+      if (r === null) {
+        await Promise.race([closed, new Promise((q) => setTimeout(q, 5_000))]);   // 'exit' can beat the last stderr chunk
+        // A neighbour took the number freePort() let go: it is no longer ours to
+        // sweep (the after() sweep SIGHUPs every launcher or proxy on a registered
+        // port, a neighbour's included), retried or not, so it leaves the list
+        // before anything throws.
+        const inUse = /EADDRINUSE/.test(warned);
+        const i = usedPorts.indexOf(port);
+        if (inUse && i >= 0) usedPorts.splice(i, 1);
+        busy = tries > 1 && inUse;
+        assert.ok(busy, `the launcher exited before the held port came up. stdout: ${said} stderr: ${warned}`);
+        break;
+      }
+      if (!r.startsWith("ERR:") && /proxy listening on/.test(said)) {
+        assert.match(r, /"status":\s*"ok"/, `a 200 that is not the proxy's: ${r}`);
+        break;
+      }
+      assert.ok(Date.now() < by, `the held port never came up and the launcher is still running; last probe: ${r}. stdout: ${said} stderr: ${warned}`);
+      await new Promise((q) => setTimeout(q, 50));
+    }
+    if (!busy) await fn({ get, killProxy, proxyPid, launcher, exited, port });
   } finally {
     // SIGTERM first: SIGKILL cannot be forwarded, so the proxy would outlive
     // its parent and keep this file's event loop alive on its pipes.
@@ -259,7 +385,25 @@ async function withHeldPort(fn, { subcommand = "server", extraEnv = {} } = {}) {
       await new Promise((r) => setTimeout(r, 300));
     }
   }
+  if (busy) return withHeldPort(fn, { subcommand, extraEnv }, tries - 1);
 }
+
+// A NEIGHBOUR CAN TAKE THE NUMBER freePort() LET GO before the launcher binds it.
+// Under `server` the launcher then exits, which is known at once and says why, and
+// the fixture takes another number. `run-service` may instead exit 0 in silence:
+// that fails at once and is not retried. Staged with a listener of our own.
+it("says what the launcher said when it exits before the port is up, and retakes a taken port", async () => {
+  const squatter = net.createServer((c) => c.destroy());
+  await new Promise((r) => squatter.listen(0, "127.0.0.1", r));
+  const taken = squatter.address().port;
+  try {
+    await assert.rejects(withHeldPort(async () => {}, { port: taken }, 1),
+      /exited before the held port came up[\s\S]*EADDRINUSE/);
+    let got;
+    await withHeldPort(async ({ port }) => { got = port; }, { port: taken });
+    assert.ok(got && got !== taken, `the launcher came up on ${got}, the number the neighbour holds`);
+  } finally { squatter.close(); }
+});
 
 // The launcher holds the advertised port and relays, so a proxy that dies
 // never unbinds it — and a client that baked HTTPS_PROXY at exec, for which
@@ -303,6 +447,91 @@ setInterval(() => {}, 1e9);
   }
 });
 
+// A PORT WITHHELDPORT GAVE UP ON IS NOT THE FILE'S TO SWEEP: after() sweeps every
+// usedPorts number, so a number a neighbour took (EADDRINUSE, retry on a fresh
+// one) must leave the list or the sweep signals what the neighbour runs there.
+// Staged with a listener of our own on a registered number (`port` is that seam):
+// nothing is signalled, the list is what is read.
+async function withNeighbour(fn) {
+  const squatter = net.createServer();
+  await new Promise((r) => squatter.listen(0, "127.0.0.1", r));
+  try { await fn(squatter.address().port); } finally { squatter.close(); }
+}
+
+it("drops a port a neighbour took from the sweep list when it retries on another", async () => {
+  await withNeighbour(async (taken) => {
+    usedPorts.push(taken);
+    let got;
+    await withHeldPort(async ({ port }) => { got = port; }, { port: taken });
+    assert.ok(got && got !== taken, "control: the launcher came up on the number the neighbour held, so nothing was retried");
+    assert.ok(!usedPorts.includes(taken), `${taken} was given up on but is still in the list the after() sweep SIGHUPs`);
+  });
+});
+
+// On the LAST try the same EADDRINUSE is not retried but thrown, and the number
+// is the neighbour's all the same.
+it("drops a port a neighbour took from the sweep list on the last try too", async () => {
+  await withNeighbour(async (taken) => {
+    usedPorts.push(taken);
+    await assert.rejects(withHeldPort(async () => {}, { port: taken }, 1), /exited before the held port came up/);
+    assert.ok(!usedPorts.includes(taken), `${taken} was given up on but is still in the list the after() sweep SIGHUPs`);
+  });
+});
+
+// splice(indexOf(x), 1) with x absent is splice(-1, 1): the LAST registered port,
+// some other case's, silently leaves the list. Read as the start index of every
+// splice, because the list itself is being pushed to by cases running beside this.
+it("drops only the port it gave up on, never the last one registered", async () => {
+  await withNeighbour(async (taken) => {
+    const splice = usedPorts.splice;
+    const starts = [];
+    usedPorts.splice = (start, ...rest) => { starts.push(start); return splice.call(usedPorts, start, ...rest); };
+    let got;
+    try { await withHeldPort(async ({ port }) => { got = port; }, { port: taken }); }
+    finally { delete usedPorts.splice; }
+    assert.ok(got && got !== taken, "control: nothing was retried, so the give-up path never ran");
+    assert.deepEqual(starts.filter((s) => s < 0), [], "a splice started at -1: it dropped the last registered port");
+  });
+});
+
+// The forced-kill case's probe. classify() reads strings only: this answers "ok"
+// on a 200, else "ERR:<status> <body>" or "ERR:<code>".
+//
+// RESOLVE on a timeout, never merely fire: `timeout` does not abort the request,
+// so an unhandled one leaves the caller's hammer pending for good. And 15s,
+// because THIS PROCESS stalls, not the server: the file runs its cases
+// concurrently in one process, and a sibling's synchronous lsof/ps
+// (proc-helpers.mjs) blocks its event loop for seconds. Measured under 4
+// concurrent copies of this file: stalls up to 9.7s, so 1s and 3s both
+// red the readiness assert. 15s is 1.5x that; only a real hang gets here.
+const healthGet = (port) => new Promise((res) => {
+  const q = http.get({ host: "127.0.0.1", port, path: "/health", timeout: 15_000 }, (r) => {
+    let b = ""; r.on("data", (d) => (b += d));
+    r.on("end", () => res(r.statusCode === 200 ? "ok" : `ERR:${r.statusCode} ${b.slice(0, 160)}`));
+    r.on("close", () => res("ERR:ECONNRESET"));
+  });
+  q.on("error", (e) => res(`ERR:${e.code}`));
+  q.on("timeout", () => { q.destroy(); res("ERR:ETIMEDOUT"); });
+});
+
+it("hands classify only strings, and counts a refusal, from the forced-kill probe", async () => {
+  const serve = (handler) => new Promise((res) => {
+    const srv = http.createServer(handler);
+    srv.listen(0, "127.0.0.1", () => res(srv));
+  });
+  const answer = (status, body) => serve((q, r) => { r.statusCode = status; r.end(body); });
+  const gap = await answer(503, '{"carrying":"gap-relay"}');
+  const bad = await answer(502, "bad gateway");
+  const half = await serve((q, r) => { r.writeHead(200, { "content-length": 10 }); r.write("ok", () => r.destroy()); });
+  const dead = Number(new URL(DEAD_HOP).port);    // below every bind-to-0 number: ECONNREFUSED
+  try {
+    assert.equal(await healthGet(dead).then(classify), OUTAGE.REFUSED, "an unowned port is a refusal");
+    assert.equal(await healthGet(gap.address().port).then(classify), null, "a carrying gap is not an outage");
+    assert.equal(await healthGet(bad.address().port).then(classify), OUTAGE.RESET, "a 502 is a cut");
+    assert.equal(await healthGet(half.address().port).then(classify), OUTAGE.RESET, "a reply cut mid-body is a cut");
+  } finally { gap.close(); bad.close(); half.close(); }
+});
+
 it("cuts nothing on the held port while the proxy restarts", async () => {
   await withHeldPort(async ({ get, killProxy }) => {
     killProxy();
@@ -330,19 +559,33 @@ it("cuts nothing on the held port while the proxy restarts", async () => {
     // {"status":"degraded","failed_extensions":[…]} means a real proxy came up
     // broken, which is a defect and must stay red. Telling them apart needs the
     // body, which is why the probe carries it.
-    const cut = [];
-    let served = false;
-    const until = Date.now() + 10_000;
-    while (!served && Date.now() < until) {
-      const b = await get();
-      if (b.startsWith("ERR:")) { if (classify(b)) cut.push(b); }
-      else served = JSON.parse(b).status === "ok";
-      await new Promise((r) => setTimeout(r, 20));
-    }
+    const { served, cut } = await untilServed(get);
     assert.ok(cut.length <= 1, `the held port cut ${cut.length} connection(s) during the restart: ` +
       `${[...new Set(cut)].join(", ")}`);
     assert.ok(served, "the proxy never came back on the held port");
   });
+});
+
+// A busy host is late, not down: the successor here comes up only 11 s after
+// the kill, and the wait the case above uses has to see it.
+it("waits out a successor that takes more than 10 s to serve", async () => {
+  await withFakeProxy(
+    'import fs from "node:fs"; import http from "node:http";\n' +
+    'const downUntil = new URL("./down-until", import.meta.url);\n' +
+    'if (fs.existsSync(downUntil) && Date.now() < Number(fs.readFileSync(downUntil))) process.exit(1);\n' +
+    'const parent = process.ppid; setInterval(() => process.ppid === parent || process.exit(), 500);\n' +
+    'http.createServer((q, r) => r.end(\'{"status":"ok"}\')).listen({ fd: 3 },\n' +
+    '  () => process.stdout.write("proxy listening on 127.0.0.1:0\\n"));\n',
+    async ({ launcher, port, serverFile }) => {
+      const get = () => healthOf(port);
+      assert.ok((await untilServed(get)).served, "the stand-in never came up behind the holder");
+      const kid = Number(execFileSync("pgrep", ["-P", String(launcher.pid)], { encoding: "utf8" })
+        .trim().split("\n").find((q) => /scratch-fake-server-/.test(cmdOf(q))));
+      assert.ok(kid > 1, "no stand-in to kill, so this measures nothing");
+      writeFileSync(join(dirname(serverFile), "down-until"), String(Date.now() + 11_000));
+      process.kill(kid, "SIGKILL");
+      assert.ok((await untilServed(get)).served, "gave up on a proxy that was coming back");
+    });
 });
 
 // NOTHING IS KILLED HERE. The holder and the proxy hold the SAME listening
@@ -357,19 +600,21 @@ it("cuts nothing on the held port while the proxy restarts", async () => {
 // by whichever process wins, so a serial probe reads 100% healthy against a
 // holder losing a fifth of everything. Measured before the fix, 200 concurrent
 // requests: hung=36 acceptedByHolder=36, exactly 1:1.
-it("serves every concurrent request while nothing restarts", async () => {
+it("serves every concurrent request while nothing restarts", async (t) => {
   await withHeldPort(async ({ port }) => {
-    const one = () => new Promise((res) => {
-      const r = http.get({ host: "127.0.0.1", port, path: "/health", agent: false }, (q) => {
-        let b = ""; q.on("data", (d) => (b += d));
-        q.on("end", () => res(q.statusCode === 200 ? "ok" : `ERR:${q.statusCode} ${b.slice(0, 160)}`));
-      });
-      // Well under the 8s a hung accept would cost, and far above a served
-      // request on loopback: the failure this catches is unbounded, not slow.
-      r.setTimeout(3_000, () => { r.destroy(); res("HUNG"); });
-      r.on("error", (e) => res(e.code || "ERR"));
-    });
-    const out = await Promise.all(Array.from({ length: 200 }, one));
+    // ONE overall deadline, not a cut at 3 s. A starved or paused proxy child
+    // still ACCEPTS every connection and answers late (child stopped 5 s: 200 of
+    // 200 connected, 0 answered at 3 s, 200 at 5.1 s, none lost): a slow box. This
+    // case catches a holder that accepts and NEVER answers. `late` shows a slow
+    // box without making it red.
+    const t0 = Date.now();
+    let late = 0;
+    const out = await Promise.all(Array.from({ length: 200 }, async () => {
+      const v = await verdict(hit(port), 20_000);
+      if (v === "ok" && Date.now() - t0 > 3_000) late++;
+      return v;
+    }));
+    t.diagnostic(`${late} of 200 requests were answered after 3s`);
     const bad = out.filter((r) => r !== "ok");
     assert.equal(bad.length, 0,
       `${bad.length} of 200 concurrent requests were not served: ` +
@@ -562,24 +807,33 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
   await rm(flag, { force: true });
   await withFakeProxy(
     `import fs from "node:fs"; import net from "node:net";\n` +
-    `if (fs.existsSync(${JSON.stringify(flag)})) { process.stderr.write("cannot start\\n"); process.exit(1); }\n` +
-    `fs.writeFileSync(${JSON.stringify(flag)}, "1");\n` +
+    `if (fs.existsSync(${JSON.stringify(flag)})) { process.stderr.write("cannot start " + Date.now() + "\\n"); process.exit(1); }\n` +
     `const s = net.createServer((c) => c.end("HTTP/1.1 200 OK\\r\\ncontent-length:2\\r\\n\\r\\nok"));\n` +
-    `s.listen(0, "127.0.0.1", () => process.stdout.write("proxy listening on 127.0.0.1:" + s.address().port + "\\n"));\n`,
+    // The flag AFTER the announcement: only a launcher that has that line to
+    // read counts this generation as served, however soon it is killed.
+    `s.listen(0, "127.0.0.1", () => {\n` +
+    `  process.stdout.write("proxy listening on 127.0.0.1:" + s.address().port + "\\n");\n` +
+    `  fs.writeFileSync(${JSON.stringify(flag)}, "1");\n` +
+    `});\n`,
     async ({ launcher, bound, stderr }) => {
       // Let the one good generation come up, then kill it: every restart now
       // fails. Waited on the FLAG the fake proxy writes, not on a duration —
       // a fixed sleep has to cover the slowest box and still races on it.
-      const started = Date.now() + 15_000;
-      while (!existsSync(flag) && Date.now() < started) await new Promise((r) => setTimeout(r, 20));
-      let out = "";
-      try { out = execFileSync("pgrep", ["-P", String(launcher.pid)]).toString(); } catch {}
       // THE PROXY child. A holder also parents a standby relay, and taking the
       // first pid killed that instead — the fake proxy went on serving and the
       // case measured a backoff that never happened.
-      const kid = Number(out.trim().split("\n").filter(Boolean)
-        .find((q) => /scratch-fake-server-/.test(cmdOf(q))));
-      assert.ok(Number.isInteger(kid) && kid > 1, "the fake proxy never started, so this measures nothing");
+      const started = Date.now() + RECOVERY_MS;
+      let kid;
+      while (!kid && Date.now() < started) {
+        await new Promise((r) => setTimeout(r, 100));   // pgrep blocks the loop
+        if (!existsSync(flag)) continue;
+        try {
+          kid = Number(execFileSync("pgrep", ["-P", String(launcher.pid)]).toString().trim().split("\n")
+            .find((q) => /scratch-fake-server-/.test(cmdOf(q))));
+        } catch {}
+      }
+      assert.ok(kid > 1, "the fake proxy never started, so this measures nothing");
+      const killedAt = Date.now();
       process.kill(kid, "SIGKILL");
       // Long enough for an UNBACKED-OFF loop to blow the ceiling: at the 25ms
       // base the ladder tops out at 500ms, so ~1.2s admits at most a handful of
@@ -601,9 +855,12 @@ it("keeps the port and backs off when a proxy that had served stops starting", a
         held = await bound();
       }
       assert.equal(held, true, "the port was released while sessions were still wired to it");
-      // Backed off: an unbounded loop reaches ~40 in this window.
-      const tries = (stderr().match(/cannot start/g) || []).length;
-      assert.ok(tries <= 10, `respawned ${tries} times in 1.2s — the backoff is not applied`);
+      // Backed off: an unbounded loop reaches ~40 in this window. Counted by the
+      // stand-in's own stamps, not by when this runner reads its stderr: a read
+      // after a neighbour's lsof stall saw 0 tries (nothing drained yet) or 15
+      // (everything since the kill).
+      const tries = await triesWithin(stderr, killedAt, 1_200, RECOVERY_MS);
+      assert.ok(tries <= 10, `respawned ${tries} times in 1.2s: the backoff is not applied`);
     });
   await rm(flag, { force: true });
 });
@@ -723,7 +980,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         process.kill(first, "SIGTERM");
         // Until a DIFFERENT pid owns the port: waiting a fixed time either
         // races the handover or pads the run.
-        const deadline = Date.now() + 20_000;
+        const deadline = Date.now() + RECOVERY_MS;
         while (proxyPid() === first && Date.now() < deadline)
           await new Promise((r) => setTimeout(r, 50));
         await new Promise((r) => setTimeout(r, 300));   // sample past the swap
@@ -741,10 +998,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
     it("holds the port across a proxy death without CACHE_FIX_HOLD_PORT", async () => {
       await withHeldPort(async ({ get, killProxy }) => {
         killProxy();
-        const deadline = Date.now() + 20_000;
-        let body = await get();
-        while (body.startsWith("ERR:") && Date.now() < deadline) body = await get();
-        assert.equal(JSON.parse(body).status, "ok", "the port did not come back under run-service");
+        await assertServes(get, "the port did not come back under run-service");
       }, { subcommand: "run-service", extraEnv: { CACHE_FIX_HOLD_PORT: "" } });
     });
 
@@ -798,21 +1052,13 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       const holder = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       let kid = 0;
       try {
-        const up = Date.now() + 15_000;
-        while (Date.now() < up) {
-          const body = await new Promise((res) => {
-            http.get({ host: "127.0.0.1", port, path: "/health", timeout: 3_000 }, (r) => {
-              let b = ""; r.on("data", (d) => (b += d)); r.on("end", () => res(b));
-            }).on("error", (e) => res(`ERR:${e.code}`));
-          });
-          if (!body.startsWith("ERR:")) break;
-        }
+        await assertServes(() => healthOf(port), "the holder never came up");
         try { kid = Number(execFileSync("pgrep", ["-P", String(holder.pid)]).toString().trim().split("\n")[0]); } catch {}
         assert.ok(kid > 1, "the holder never spawned a proxy, so this measures nothing");
 
         holder.kill("SIGKILL");
         // The child polls for its parent, so give it a beat past that interval.
-        const gone = Date.now() + 10_000;
+        const gone = Date.now() + RECOVERY_MS;
         const alive = () => { try { process.kill(kid, 0); return true; } catch { return false; } };
         while (alive() && Date.now() < gone) await new Promise((r) => setTimeout(r, 100));
         assert.ok(!alive(),
@@ -886,14 +1132,11 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       });
       const first = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       try {
-        const up = Date.now() + 15_000;
-        let body = await get();
-        while (body.startsWith("ERR:") && Date.now() < up) body = await get();
-        assert.equal(JSON.parse(body).status, "ok", "the holder never came up");
+        await assertServes(get, "the holder never came up");
 
         // SIGKILL, the shape a supervisor cannot catch: OOM, container stop, kill -9.
         first.kill("SIGKILL");
-        const healed = Date.now() + 20_000;
+        const healed = Date.now() + RECOVERY_MS;
         let back = false;
         while (!back && Date.now() < healed) {
           await new Promise((r) => setTimeout(r, 200));
@@ -924,7 +1167,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
           }
           return false;
         };
-        const byWhen = Date.now() + 25_000;
+        const byWhen = Date.now() + RECOVERY_MS;
         let supervised = false;
         while (!supervised && Date.now() < byWhen) {
           await new Promise((r) => setTimeout(r, 300));
@@ -1037,10 +1280,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       let warned = "";
       let taker = null;
       try {
-        const up = Date.now() + 15_000;
-        let body = await get();
-        while (body.startsWith("ERR:") && Date.now() < up) body = await get();
-        assert.equal(JSON.parse(body).status, "ok", "nothing served the port");
+        await assertServes(get, "nothing served the port");
 
         // TRAFFIC ACROSS THE TAKEOVER, started before the taker exists — the
         // whole window is between the incumbent letting go and the new child
@@ -1237,14 +1477,20 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         'if (fd === null) { process.stderr.write("no LISTEN_FDS\\n"); process.exit(1); }\n' +
         's.listen({ fd }, () => process.stdout.write("proxy listening on 127.0.0.1:0\\n"));\n',
         async ({ launcher, port }) => {
-          const get = () => new Promise((res) => {
-            http.get({ host: "127.0.0.1", port, path: "/health", timeout: 3_000 }, (r) => {
-              r.resume(); r.on("end", () => res(r.statusCode));
-            }).on("error", (e) => res(e.code));
-          });
-          const up = Date.now() + 10_000;
-          while (Date.now() < up && (await get()) !== 200) await new Promise((r) => setTimeout(r, 50));
-          assert.equal(await get(), 200, "the stand-in never came up behind the holder");
+          // THE SAME SHAPE AS EVERY OTHER PROBE classify() READS. `classify`
+          // reads a BODY and keys on an `ERR:` prefix, so a probe resolving a
+          // bare status number or a bare errno makes every classification null
+          // and the refusal assert below true by construction. Measured on what
+          // this probe can produce: cut=[503,503,ECONNREFUSED,ECONNRESET,
+          // ETIMEDOUT,404] -> classify all null -> refused=[] -> the assert
+          // passes holding three real refusals, in a case named for counting.
+          const get = () => healthGet(port);
+          const up = Date.now() + RECOVERY_MS;
+          // Assert the loop's last value: a second get() after "ok" is one more
+          // chance to time out on a stall.
+          let v;
+          while (Date.now() < up && (v = await get()) !== "ok") await new Promise((r) => setTimeout(r, 50));
+          assert.equal(v, "ok", "the stand-in never came up behind the holder");
 
           const seen = [];
           const hammer = (async () => {
@@ -1278,7 +1524,8 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
           }, 250);
           await hammer;
 
-          const cut = seen.filter((c) => c !== 200);
+          // A carrying gap (classify() null) is not a cut.
+          const cut = seen.filter((c) => c !== "ok" && classify(c));
           // A REFUSAL means the address had no owner, and a session that baked
           // HTTPS_PROXY at exec is stranded. The holder exists to make that
           // rare — but on a FORCED kill it cannot make it zero, and asserting
@@ -1821,7 +2068,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
         // A hang must FAIL, and fail with the timing named.
         const code = await Promise.race([
           new Promise((r) => second.on("exit", (c) => r(c))),
-          new Promise((r) => setTimeout(() => r("HUNG"), 20_000)),
+          new Promise((r) => setTimeout(() => r("HUNG"), 20_000).unref()),
         ]);
         try { second.kill("SIGKILL"); } catch {}
         assert.equal(code, 0, "a second run-service must exit 0 rather than fail, hang, or fork a rival proxy");
@@ -1859,9 +2106,12 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       const p = spawn(process.execPath, [launcherPath, "run-service"], { env, stdio: ["ignore", "pipe", "pipe"] });
       let err = "";
       p.stderr.on("data", (d) => { err += d; });
+      // "close", not "exit": under load "exit" fires before the child's stderr is
+      // read (measured: err === "" at "exit" in 82 of 120 concurrent copies, the
+      // message there at "close"). "close" waits for the stdio to drain.
       const code = await Promise.race([
-        new Promise((r) => p.on("exit", (c) => r(c))),
-        new Promise((r) => setTimeout(() => r("HUNG"), 25_000)),
+        new Promise((r) => p.on("close", (c) => r(c))),
+        new Promise((r) => setTimeout(() => r("HUNG"), 25_000).unref()),
       ]);
       try { p.kill("SIGKILL"); } catch {}
       assert.equal(code, 1,
@@ -1939,8 +2189,9 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       if (!v6ok) return;   // no IPv6 loopback on this box; nothing to measure
 
       const port = await freePort();
+      // A probe that only timed out on a busy host is not the failure this case is for.
       const env = { ...process.env, CACHE_FIX_PROXY_BIND: "::1",
-                    CACHE_FIX_PROXY_PORT: String(port),
+                    CACHE_FIX_PROXY_PORT: String(port), CACHE_FIX_PROBE_TIMEOUT_MS: "30000",
                     CACHE_FIX_FORWARD_PROXY: "on", CACHE_FIX_SELF_HEAL: "off" };
       for (const k of [...HOP_ENV, "LISTEN_FDS", "LISTEN_PID", "CACHE_FIX_HOLD_PORT",
                        "CACHE_FIX_HELD_PORT"]) delete env[k];
@@ -1957,7 +2208,9 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
               if (p.exitCode !== null) { clearInterval(tick); r(false); }
             }, 100);
           }),
-          new Promise((r) => setTimeout(() => r(false), 25_000)),
+          // unref, here and below: a timer that lost the race must not keep the
+          // file open for the whole budget.
+          new Promise((r) => setTimeout(() => r(false), RECOVERY_MS).unref()),
         ]);
         assert.ok(listening,
           `an IPv6 bind never came up. exit=${p.exitCode}, output: ${JSON.stringify(out.slice(0, 300))}`);
@@ -2000,7 +2253,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
             if (m) { clearInterval(tick); r(Number(m[1])); }
           }, 100);
         }),
-        new Promise((r) => setTimeout(() => r(0), 25_000)),
+        new Promise((r) => setTimeout(() => r(0), RECOVERY_MS).unref()),
       ]);
       try {
         assert.ok(bound > 0, `the holder never reported a bound port; stdout: ${JSON.stringify(out.slice(-200))}`);
@@ -2025,7 +2278,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
               if (q) { clearInterval(tick); r(q); }
             }, 100);
           }),
-          new Promise((r) => setTimeout(() => r(0), 15_000)),
+          new Promise((r) => setTimeout(() => r(0), RECOVERY_MS).unref()),
         ]);
         assert.ok(kid, "premise: the holder never spawned a proxy child, so nothing was measured");
         const held = heldPortOf(kid);
@@ -2155,8 +2408,8 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
       return Number.isInteger(p) && p > 1 ? p : 0;
     } catch { return 0; }
   };
-  const settleFor = async (launcher, was, ms) => {
-    const until = Date.now() + ms;
+  const settleFor = async (launcher, was) => {
+    const until = Date.now() + RECOVERY_MS;
     while (Date.now() < until) {
       const now = pidOn(launcher);
       if (now && now !== was) return now;
@@ -2188,7 +2441,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 
   it("restarts the proxy onto source whose BYTES changed", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started, so this measures nothing");
       await writeFile(serverFile, serving + "\n// deployed\n");
       // BOTH, in this order: the watcher said it acted, and only THEN is a
@@ -2198,8 +2451,8 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
       assert.ok(await saidWithin(stderr, 30_000),
         "the watcher never noticed a deploy that landed on disk. Launcher stderr: " +
         JSON.stringify(stderr().slice(-400)));
-      const after = await settleFor(launcher, before, 8_000);
-      assert.notEqual(after, before,
+      const after = await settleFor(launcher, before);
+      assert.ok(after && after !== before,
         "a deploy landed on disk and the running proxy kept serving the old bytes — " +
         "the state this exists to end, and the one a human has to notice today");
     }, { watchMs: 300, selfHeal: "on" });
@@ -2226,7 +2479,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // a load story — a starved watcher that gets ONE tick in 30s still announces.
   it("still says a deploy landed when the proxy restarted into it", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started, so this measures nothing");
       // The race made deterministic: the child goes at the moment the new bytes
       // land, so the respawn re-reads the file it is supposed to be announcing.
@@ -2238,7 +2491,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
         "only record that the running code changed, on the one host where an " +
         "operator would go looking. Launcher stderr: " +
         JSON.stringify(stderr().slice(-400)));
-      const after = await settleFor(launcher, before, 8_000);
+      const after = await settleFor(launcher, before);
       assert.notEqual(after, 0, "no proxy came back at all after the restart");
     }, { watchMs: 300, selfHeal: "on" });
   });
@@ -2252,10 +2505,10 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // something else is already wrong.
   it("says nothing when a restart picks up the SAME bytes", async () => {
     await withFakeProxy(serving, async ({ launcher, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       try { process.kill(before, "SIGKILL"); } catch { }
-      const after = await settleFor(launcher, before, 8_000);
+      const after = await settleFor(launcher, before);
       assert.ok(after && after !== before,
         "no respawn happened, so this measured nothing — the case needs a real restart");
       await new Promise((r) => setTimeout(r, 1_000));
@@ -2267,7 +2520,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 
   it("leaves a healthy proxy alone when only the mtime moved", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       // `touch` — what rsync -a, a rebuild that reproduces, or a restored backup
       // do. cswap's pin recycled a healthy daemon on exactly this.
@@ -2286,7 +2539,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // identical defect, found from the other side of the same conversation.
   it("honours CACHE_FIX_SELF_HEAL=off", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       await writeFile(serverFile, serving + "\n// operator is editing\n");
       await new Promise((r) => setTimeout(r, 2_000));
@@ -2318,11 +2571,11 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
   // reached this time through an announcement rather than through a restart.
   it("says nothing on a restart into changed bytes when the watcher is off", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       await writeFile(serverFile, serving + "\n// operator is editing\n");
       try { process.kill(before, "SIGKILL"); } catch { }
-      const after = await settleFor(launcher, before, 8_000);
+      const after = await settleFor(launcher, before);
       assert.ok(after && after !== before,
         "no respawn happened, so this measured nothing — the case needs a real restart");
       await new Promise((r) => setTimeout(r, 1_000));
@@ -2336,7 +2589,7 @@ describe("deploy watcher (CACHE_FIX_WATCH_DEPLOY_MS)", () => {
 
   it("is off unless asked for", async () => {
     await withFakeProxy(serving, async ({ launcher, serverFile, stderr }) => {
-      const before = await settleFor(launcher, 0, 8_000);
+      const before = await settleFor(launcher, 0);
       assert.ok(before, "the stand-in proxy never started");
       await writeFile(serverFile, serving + "\n// deployed\n");
       await new Promise((r) => setTimeout(r, 2_000));

@@ -61,6 +61,16 @@ test("no test file declares cases behind a collection-time condition", () => {
     `which the runner reports.`);
 });
 
+// A race's losing timer, left ref'd, holds the file's process open after its last case.
+test("the held-port file unrefs its HUNG race timers", () => {
+  const src = stripComments(readFileSync(join(testDir, "proxy-held-port.test.mjs"), "utf8"));
+  const timers = [...src.matchAll(/setTimeout\(\(\) => r\("HUNG"\), [^)]+\)(\.unref\(\))?/g)];
+  assert.ok(timers.length > 0, "no HUNG race timer found, so this guards nothing");
+  const refd = timers.filter((m) => !m[1])
+    .map((m) => `line ${src.slice(0, m.index).split("\n").length}: ${m[0]}`);
+  assert.deepEqual(refd, [], `ref'd race timers: ${refd.join(" | ")}`);
+});
+
 // A WAIT WITH NO DEADLINE CANNOT FAIL — it hangs, and `node --test` has no
 // default test timeout, so the case never reports, the file never finishes, and
 // the job idles to the runner's cap with every check still "in progress".
@@ -172,7 +182,8 @@ test("every hop-bearing env the relay reads is scrubbed by the fixtures", () => 
 // several byte-identical probe closures, and the first fix reached three of
 // them while two kept returning a bare code. A fourth copy is one paste away.
 test("every /health probe carries the body it failed with", () => {
-  const src = readFileSync(join(testDir, "proxy-held-port.test.mjs"), "utf8");
+  const src = ["proxy-held-port.test.mjs", "proc-helpers.mjs"]
+    .map((f) => readFileSync(join(testDir, f), "utf8")).join("\n");
   const bare = [...src.matchAll(/`ERR:\$\{[qr]\.statusCode\}`/g)];
   assert.equal(bare.length, 0,
     `${bare.length} probe(s) return a bare ERR:<code>; append the body ` +
@@ -1022,7 +1033,7 @@ test("the suite derives its parallelism from the machine", () => {
     //
     // So: the expression must BE the bound, whitespace-normalised. That absorbs a
     // reformat and an interior comment, and refuses everything above. It also
-    // pins the two files to the same expression and makes a deliberate change to
+    // pins each file to its expression and makes a deliberate change to
     // it edit this line — the same contract the roster already imposes, and the
     // reason `let` is not in the roster regex: a `let` bound leaves the roster and
     // fails there instead, loudly.
@@ -1032,7 +1043,7 @@ test("the suite derives its parallelism from the machine", () => {
     // computed 2 and two real proxies booted at once — the oversubscription
     // this file's own comment two paragraphs down calls the defect class,
     // while the bound looked derived-from-the-machine to any reader.
-    //   cores  1 2 3 4 8 48
+    //   cores  1 2 3 4 8 48   (uncapped)
     //   max(2) 2 2 2 2 4 24
     //   max(1) 1 1 1 2 4 24     <- differs ONLY at 1-3 cores
     //
@@ -1045,7 +1056,10 @@ test("the suite derives its parallelism from the machine", () => {
     // is not asserted anywhere here, on purpose (see above), so the effect
     // there is unmeasured in both directions. Keep the change because the bound
     // is wrong on its own terms, and never because CI went green after it.
-    const BOUND = "Math.max(1, Math.floor(availableParallelism() / 2))";
+    // proxy-held-port also caps at 4; why is in its own comment.
+    const BOUND = f === "proxy-held-port.test.mjs"
+      ? "Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)))"
+      : "Math.max(1, Math.floor(availableParallelism() / 2))";
     const assigns = [...src.matchAll(/\bCONCURRENCY\b\s*=\s*([^;]*);/g)]
       .map((m) => m[1].replace(/\s+/g, " ").trim());
     assert.deepEqual(assigns, [BOUND],
