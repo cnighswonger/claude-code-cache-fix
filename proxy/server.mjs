@@ -866,6 +866,8 @@ delete process.env.LISTEN_PID;
 // stopping its child re-opens the race silently. A flag survives new call sites;
 // an ordering does not.
 let releasingPort = false;
+// A healed holder has our socket and puts its own proxy on it.
+let socketPassedOn = false;
 
 function inheritedFd() {
   if (!(HANDED_DOWN.fds >= 1)) return null;
@@ -1268,9 +1270,6 @@ if (invokedAsScript) {
 // a second. Gated on being spawned by the holder (CACHE_FIX_PROXY_PORT=0 is how
 // it tells the child to take an ephemeral port), so a proxy an operator runs
 // directly from a shell is never killed by its parent exiting.
-// Is a DIFFERENT process serving the advertised port? Used only while handing
-// over to a replacement holder: we still hold the socket, so "is the port up"
-// would answer yes about ourselves. Ownership by pid is the question.
 // scheme://host:port of a hop URL, with any credentials dropped. Empty for
 // anything unparseable, so a malformed value publishes nothing rather than
 // itself — and empty for anything that is not http(s), because `URL` reads
@@ -1343,6 +1342,7 @@ function isProxyPid(pid) {
   } catch { return false; }
 }
 
+// Not the self-heal's exit test: a successor holds the socket before it accepts.
 export function successorServing(port) {
   // The /proc attempt is skippable so the lsof path below can be exercised on a
   // machine that HAS /proc. Without it the fallback is only reachable by running
@@ -1422,6 +1422,30 @@ export function successorServing(port) {
     }
   } catch { /* lsof absent or nobody listening: the ceiling is the fallback */ }
   return false;
+}
+
+// Whether a proxy other than us answers on the port. We accept on the same
+// socket, so an answer on a connection our server took is our own.
+function otherProxyAnswers(server, port) {
+  return new Promise((resolve) => {
+    const taken = new Set();
+    const note = (s) => taken.add(s.remotePort);
+    server?.on("connection", note);
+    // A wildcard bind is dialled at its loopback.
+    const host = { "0.0.0.0": "127.0.0.1", "::": "::1" }[config.bind] || config.bind;
+    let answered = false;
+    http.get({ host, port, path: "/health", agent: false, timeout: 1_000 }, (res) => {
+      const from = res.socket.localPort;
+      let body = "";
+      res.on("data", (d) => { body += d; }).on("end", () => {
+        // The gap relay answers 503 too, and it is no successor.
+        answered = !taken.has(from) && (res.statusCode === 200 ||
+          (res.statusCode === 503 && body.includes('"status":"degraded"')));
+      });
+    }).on("timeout", function () { this.destroy(); })
+      .on("error", () => {})
+      .on("close", () => { server?.off("connection", note); resolve(answered); });
+  });
 }
 
 // stdout/stderr belong to the SUPERVISOR, and it can die first.
@@ -1562,6 +1586,7 @@ function exitWithParent(getActive) {
                  CACHE_FIX_HELD_PORT: undefined, CACHE_FIX_HELD_BY: undefined,
                  ...(adopt && { CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1" }) },
         }).unref();
+        socketPassedOn = adopt;
         // One successor: each further tick would start another holder.
         clearInterval(healTick);
         process.stderr.write(`[cache-fix] holder died; started a new one on ${advertised}\n`);
@@ -1571,20 +1596,18 @@ function exitWithParent(getActive) {
         // idle waiting to die. We already hold the socket; there is no reason
         // to stop answering with it before someone else can.
         //
-        // Poll, do not guess a delay: a boot takes what it takes, and a fixed
-        // sleep is either an outage or a stall. When the new holder's proxy has
-        // the port, our own accept attempts stop winning connections and we can
-        // go. Bounded so a successor that never starts cannot pin us forever —
-        // at the ceiling we leave anyway and the holder's own restart ladder
-        // takes over, which is the pre-existing behaviour.
+        // Ask the port, do not guess a delay: we go once another proxy has
+        // answered on it. Bounded so a successor that never answers cannot pin
+        // us forever: at the ceiling we leave anyway and the holder's own
+        // restart ladder takes over, which is the pre-existing behaviour.
         const until = Date.now() + 30_000;
-        const wait = setInterval(() => {
-          if (Date.now() < until && !successorServing(advertised)) return;
-          clearInterval(wait);
+        (async () => {
+          while (Date.now() < until && !(await otherProxyAnswers(getActive()?.server, advertised))) {
+            await new Promise((r) => setTimeout(r, 100).unref());
+          }
           // Through shutdown(): process.exit cut every reply we still carried.
           process.kill(process.pid, "SIGHUP");
-        }, 100);
-        wait.unref();
+        })();
         return;
       } catch (e) {
         process.stderr.write(`[cache-fix] holder died and the respawn failed: ${e.message}\n`);
@@ -1717,7 +1740,7 @@ if (invokedAsScript) {
     // next child on the descriptor it never let go of.
     const heldByLiveHolder = !!process.env.CACHE_FIX_HELD_BY
       && process.env.CACHE_FIX_HELD_BY === String(process.ppid);
-    const askForSuccessor = active.inheritedSocket && !releasing && !heldByLiveHolder;
+    const askForSuccessor = active.inheritedSocket && !releasing && !heldByLiveHolder && !socketPassedOn;
     // WHETHER ONE ACTUALLY STARTED, which is not the same question as whether we
     // wanted one. The announcement below used to be keyed on the WANT, so a
     // spawn that threw still printed "(handed off)" — and the holder reads that

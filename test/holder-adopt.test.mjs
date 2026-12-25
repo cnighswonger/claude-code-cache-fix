@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -115,6 +115,48 @@ describe("a holder adopting a dead holder's socket", () => {
       assert.equal(readFileSync(join(scratch, "lsof.log"), "utf8").trim().split("\n")[0].trim(), "1",
         "the scan ran before the holder had started its proxy");
     } finally { await reap(h); }
+  });
+
+  // A released port may already carry the successor's standby.
+  it("signals no relay once released, though the look is still owed", async () => {
+    const bin = join(scratch, "owed");
+    mkdirSync(bin);
+    const lsof = execFileSync("sh", ["-c", "command -v lsof"], { encoding: "utf8" }).trim();
+    // Fails until the release is done, so no look can succeed before it.
+    writeFileSync(join(bin, "lsof"),
+      `#!/bin/sh\n[ -e "${bin}/released" ] || { : > "${bin}/failed"; exit 2; }\nexec "${lsof}" "$@"\n`, { mode: 0o755 });
+    // A reply in flight holds the released proxy, and so the holder, for 5 s.
+    const open = [];
+    const upstream = net.createServer((s) => open.push(s));
+    await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
+    const h = await adopt(join(scratch, "rel", "bin", "claude-via-proxy.mjs"),
+      { env: { PATH: `${bin}:${process.env.PATH}`, CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}` },
+        alongside: [join(scratch, "next", "bin", "gap-relay.mjs")] });
+    const [relay] = h.others;
+    const until = async (f) => { for (const by = Date.now() + 15_000; !f() && Date.now() < by;) await sleep(50); return f(); };
+    let req;
+    try {
+      assert.equal(await serving(h), "");
+      assert.ok(await until(() => existsSync(join(bin, "failed"))), "premise: the first look never ran");
+      req = http.request({ host: "127.0.0.1", port: h.port, method: "POST", path: "/v1/messages",
+        headers: { "content-type": "application/json" } });
+      req.on("error", () => {});
+      req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
+      assert.ok(await until(() => open.length), "premise: the request must be in flight at the release");
+      h.holder.kill("SIGHUP");
+      assert.ok(await until(() => !standbysOf(h.holder.pid).length), "premise: the holder never released");
+      writeFileSync(join(bin, "released"), "");
+      const freed = Date.now();
+      assert.ok(await until(() => h.holder.exitCode !== null || h.holder.signalCode), "premise: the holder never left");
+      assert.ok(Date.now() - freed > 2_500, "premise: the holder left before the look was repeated");
+      await sleep(300);
+      assert.equal(relay.signalCode ?? relay.exitCode, null, "a released holder signalled a relay on the port");
+    } finally {
+      req?.destroy();
+      for (const s of open) s.destroy();
+      upstream.close();
+      await reap(h);
+    }
   });
 
   it("looks again when the look failed", async () => {

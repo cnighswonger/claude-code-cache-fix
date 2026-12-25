@@ -666,7 +666,7 @@ function relaysOn(port, except) {
   const pids = out.trim().split("\n").map(Number)
     .filter((p) => Number.isInteger(p) && p > 1 && !except.includes(p) && p !== process.pid);
   let rows = "";
-  try { if (pids.length) rows = probe("ps", ["-p", pids.join(","), "-o", "pid=,command="]); }
+  try { if (pids.length) rows = probe("ps", ["-ww", "-p", pids.join(","), "-o", "pid=,command="]); }
   catch (e) { if (couldNotLook(e)) failed = e; }
   const relays = [...rows.matchAll(/^ *(\d+) .*\/bin\/gap-relay\.mjs(?:\s|$)/gm)].map((m) => Number(m[1]));
   return { relays, failed };

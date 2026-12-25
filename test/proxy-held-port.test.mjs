@@ -979,7 +979,7 @@ it("frees the port when signalled SIGHUP, so a claimant can take it", async () =
       const asked = [];
       const exec = (cmd, args) => {
         if (cmd === "lsof") throw Object.assign(new Error("lsof"), { status: 1, stdout: "4241\n4242\n4243\n" });
-        asked.push(args[1]);
+        asked.push(args[args.indexOf("-p") + 1]);
         return " 4241 node /x/bin/gap-relay.mjs\n 4242 node /x/proxy/server.mjs\n";
       };
       const got = Function("execFileSync", "process", `${lifted.join("\n")}\nreturn relaysOn(9901, [4243]);`)(
