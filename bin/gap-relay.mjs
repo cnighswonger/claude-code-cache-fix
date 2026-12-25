@@ -370,6 +370,10 @@ srv.on("error", (e) => {
 
 const carry = () => srv.listen({ fd: 3 }, () => process.stderr.write("[cache-fix] gap-relay carrying\n"));
 
+// SIGHUP retires us without cutting what we carry: we stop accepting now and
+// leave when the last tunnel ends.
+process.on("SIGHUP", () => srv.close(() => process.exit(0)));
+
 // STANDBY — the same relay, spawned once by the holder and then left alone,
 // accepting NOTHING until the holder is gone.
 //

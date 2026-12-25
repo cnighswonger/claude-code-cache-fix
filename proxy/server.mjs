@@ -1118,13 +1118,6 @@ export async function startProxy(options = {}) {
     inheritedSocket: listenFd === 3,
     close: () =>
       new Promise((resolve, reject) => {
-        // Retire this instance's forward-mode vote exactly once (guarded
-        // against double-close): routing/health stop passthrough behavior and
-        // the process-wide self-heal is removed with the last live instance.
-        if (!closed) {
-          closed = true;
-          if (forwardAttached) { _forwardActive--; removeSelfHeal(); }
-        }
         try { stopOAuthRefresher(); } catch {}
         try {
           if (watcher) watcher.close();
@@ -1137,7 +1130,15 @@ export async function startProxy(options = {}) {
         // rejection; only the process.exit() inside .finally() beat the
         // unhandled-rejection report to it. Both callbacks fire on the same
         // 'close' event, after the drain, so resolving is the true answer.
-        server.close((err) => (err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve()));
+        server.close((err) => {
+          // Retired when the drain ends, not when it starts, or a kept tunnel's
+          // other paths get a 404 meanwhile. Once, against a double close.
+          if (!closed) {
+            closed = true;
+            if (forwardAttached) { _forwardActive--; removeSelfHeal(); }
+          }
+          return err && err.code !== "ERR_SERVER_NOT_RUNNING" ? reject(err) : resolve();
+        });
         // NODE 18 DOES NOT DO THIS FOR US, and ba2375b silently assumed it did.
         // From 19 on, close() closes idle keep-alives itself; 18.20.8 does not —
         // measured, close never fires where 20.20.2 and 24.11.1 report 1-2 ms.
@@ -1437,7 +1438,7 @@ function say(stream, text) {
   try { stream.write(text); } catch { /* supervisor's pipe is gone; keep serving */ }
 }
 
-function exitWithParent() {
+function exitWithParent(getActive) {
   // TWO BEHAVIOURS, AND ONLY ONE IS OPTIONAL. Noticing the parent is gone and
   // EXITING must always happen; putting a new holder back on the port is what
   // an operator may want off.
@@ -1491,26 +1492,42 @@ function exitWithParent() {
   // that legitimately changes on every handover.
   const heldBy = process.env.CACHE_FIX_HELD_BY;
   const advertised = process.env.CACHE_FIX_HELD_PORT;
-  setInterval(() => {
+  const healTick = setInterval(() => {
     // Two facts, both free, and no probe: the marker outlives the holder
     // because it is our own environment, while our ppid moves to 1 the instant
     // the holder dies. The two disagreeing IS the orphaning. `born` is no
     // longer consulted — it could not tell a dead holder from a predecessor
     // that exited on purpose.
-    if (releasingPort) return;          // asked to let go: do not resurrect the lineage
+    if (releasingPort) { clearInterval(healTick); return; }  // asked to let go: do not resurrect the lineage
     if (!heldBy || heldBy === String(process.ppid)) return;
+    // One turn later: a due timer runs before the poll phase that reads a
+    // deploy's signal, whose orphan must not heal.
+    setImmediate(heal);
+    // Test seam: the poll interval. The guard above is only reachable when a
+    // release is still in flight AT a tick, and at one second a fast release
+    // finishes between ticks, so the case that pins it passed with the guard
+    // REMOVED. Same seam style as CACHE_FIX_RESTART_BASE_MS and
+    // CACHE_FIX_WATCH_DEPLOY_MS, and it makes a timing race deterministic
+    // rather than hoping for it, which is what cswap's pin did with tgkill.
+  }, Number(process.env.CACHE_FIX_SELF_HEAL_MS) || 1000).unref();
+
+  function heal() {
+    if (releasingPort) return;
     // The holder is gone and every session on this box has HTTPS_PROXY baked at
     // exec — they cannot be re-pointed, so the address must get an owner back.
     // Measured on <linux-host>: the holder died, nothing revived it, and every session
     // fell into attempt N/300 until someone woke up and started one by hand.
     //
-    // Detached and re-exec'd rather than adopted: a new holder must outlive us,
-    // and it is the holder that knows how to supervise a proxy. We hand the
-    // port over by exiting right after — the successor takes it the same way a
-    // deploy does.
+    // Detached and re-exec'd: a new holder must outlive us, and it is the holder
+    // that knows how to supervise a proxy. It adopts our listening socket where
+    // we have one to give, so the port is never released.
     // The respawn is the part `off` turns off. We still exit below.
     if (advertised && process.env.CACHE_FIX_SELF_HEAL !== "off") {
       try {
+        // Only a socket we were handed and still listen on: one we bound cannot
+        // be adopted, and after a stop fd 3 is no longer it.
+        const a = getActive();
+        const adopt = a?.inheritedSocket && a.server.listening;
         spawn(process.execPath, [join(__dirname, "..", "bin", "claude-via-proxy.mjs"), "run-service"], {
           // fd2 INHERITED, NOT DISCARDED. `stdio: "ignore"` sent all three to
           // /dev/null, which silences the holder this becomes, every proxy it
@@ -1533,7 +1550,7 @@ function exitWithParent() {
           // Inheriting a pipe that later breaks is safe: the EPIPE /
           // ERR_STREAM_DESTROYED swallower above keeps a write to a dead
           // stderr out of uncaughtException.
-          detached: true, stdio: ["ignore", "ignore", "inherit"],
+          detached: true, stdio: ["ignore", "ignore", "inherit", ...(adopt ? [3] : [])],
           // HELD_BY is cleared with HELD_PORT. It named OUR holder, which is the
           // one that just died; carrying it into the replacement makes a live
           // holder look "held" by a pid that is not its parent. Nothing acts on
@@ -1542,11 +1559,14 @@ function exitWithParent() {
           // successor's inherited EXIT_WITH_PARENT and the rival holder before
           // it. Clear it where it stops being true.
           env: { ...process.env, CACHE_FIX_PROXY_PORT: advertised,
-                 CACHE_FIX_HELD_PORT: undefined, CACHE_FIX_HELD_BY: undefined },
+                 CACHE_FIX_HELD_PORT: undefined, CACHE_FIX_HELD_BY: undefined,
+                 ...(adopt && { CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1" }) },
         }).unref();
+        // One successor: each further tick would start another holder.
+        clearInterval(healTick);
         process.stderr.write(`[cache-fix] holder died; started a new one on ${advertised}\n`);
         // KEEP SERVING UNTIL THE SUCCESSOR IS UP. Exiting the instant we have
-        // spawned a holder leaves the port with no owner for that holder's
+        // spawned a holder leaves nobody answering on the port for that holder's
         // whole boot — measured, 133-138 refused per holder death while we sat
         // idle waiting to die. We already hold the socket; there is no reason
         // to stop answering with it before someone else can.
@@ -1555,13 +1575,14 @@ function exitWithParent() {
         // sleep is either an outage or a stall. When the new holder's proxy has
         // the port, our own accept attempts stop winning connections and we can
         // go. Bounded so a successor that never starts cannot pin us forever —
-        // at the ceiling we exit anyway and the holder's own restart ladder
+        // at the ceiling we leave anyway and the holder's own restart ladder
         // takes over, which is the pre-existing behaviour.
         const until = Date.now() + 30_000;
         const wait = setInterval(() => {
           if (Date.now() < until && !successorServing(advertised)) return;
           clearInterval(wait);
-          process.exit(0);
+          // Through shutdown(): process.exit cut every reply we still carried.
+          process.kill(process.pid, "SIGHUP");
         }, 100);
         wait.unref();
         return;
@@ -1570,18 +1591,12 @@ function exitWithParent() {
       }
     }
     process.exit(0);
-    // Test seam: the poll interval. The guard above is only reachable when a
-    // release is still in flight AT a tick, and at one second a fast release
-    // finishes between ticks — so the case that pins it passed with the guard
-    // REMOVED. Same seam style as CACHE_FIX_RESTART_BASE_MS and
-    // CACHE_FIX_WATCH_DEPLOY_MS, and it makes a timing race deterministic
-    // rather than hoping for it, which is what cswap's pin did with tgkill.
-  }, Number(process.env.CACHE_FIX_SELF_HEAL_MS) || 1000).unref();
+  }
 }
 
 if (invokedAsScript) {
   let active;
-  exitWithParent();
+  exitWithParent(() => active);
   // Signals FIRST, before the await. `startProxy()` is async — it loads
   // extensions, merges the CA bundle and binds — and until it settles there is
   // no handler, so a SIGTERM in that window gets node's DEFAULT action and the
@@ -1739,7 +1754,9 @@ if (invokedAsScript) {
     // PEAK CONCURRENT 4 and 3 still alive after 4 deploys.
     say(process.stdout,
         `proxy releasing the listening socket${handedOff ? " (handed off)" : ""}\n`);
-    const budgetMs = handedOff
+    // An orphan's holder is gone, so nobody waits on its exit either.
+    const orphaned = !!process.env.CACHE_FIX_HELD_BY && !heldByLiveHolder;
+    const budgetMs = handedOff || orphaned
       ? (Number(process.env.CACHE_FIX_DRAIN_MS) || 1_800_000)
       : 5_000;
     // TIME THE DRAIN THAT FINISHED, not only the one that was cut.
@@ -1795,7 +1812,7 @@ if (invokedAsScript) {
     // (we released it above) and the successor is serving. The default is 30
     // minutes because that is well past any reply this proxy relays and still
     // bounded; CACHE_FIX_DRAIN_MS moves it for an operator who knows their own
-    // traffic. It applies to the handover path ONLY.
+    // traffic. It applies to the handover path and to an orphan.
     setTimeout(() => {
       // End the laggards rather than destroying them. `closeAllConnections()`
       // destroys the socket, and the kernel answers RST — measured, a client

@@ -161,6 +161,9 @@ class HolderSocket extends EventEmitter {
         // it left the address with nothing behind the proxy again.
         this.openStandby();
         queueMicrotask(() => this.emit("listening"));
+        // The dead holder's standby is retired after `listening`: the scan shells
+        // out, and connections that arrive meanwhile are accepted by nobody.
+        setImmediate(() => this.retireRelays());
         return this;
       }
       try { adopted.close(); } catch { }
@@ -253,6 +256,23 @@ class HolderSocket extends EventEmitter {
     queueMicrotask(() => this.emit("listening"));
     return this;
   }
+  // Repeated until one scan can look, or a failed one leaves that standby on the
+  // socket for good; the pause doubles because each hung probe blocks us.
+  retireRelays(pause = 1_000, warned = false) {
+    // While released, a successor may have its own standby on this socket.
+    if (!this._released) {
+      // Our own relays as they are now: both are replaced while we serve.
+      const { relays, failed } = relaysOn(this._port, [this._standby?.pid, this._gap?.pid]);
+      for (const p of relays) { try { process.kill(p, "SIGHUP"); } catch { } }
+      if (!failed) return;
+      const absent = failed.code === "ENOENT";
+      if (!warned) warn(`[cache-fix] ${this._port}: could not look for a dead holder's standby ` +
+                        `(${failed.code || `exit ${failed.status}`}), ${absent ? "giving up" : "trying again"}\n`);
+      if (absent) return;
+      warned = true;
+    }
+    setTimeout(() => this.retireRelays(Math.min(pause * 2, 30_000), warned), pause).unref();
+  }
   // A SECOND handle on the same port, listening, alive only while no child is.
   //
   // The holder's own handle must never listen: `uv_listen()` installs libuv's
@@ -343,6 +363,7 @@ class HolderSocket extends EventEmitter {
   // lineage dies, and two acceptors on one descriptor is the failure the gap
   // already taught us (60 of 125 reset).
   openStandby() {
+    this._released = false;
     if (this._standby || !this._handle) return;
     const fd = this._handle.fd;
     if (typeof fd !== "number" || fd < 0) return;
@@ -400,6 +421,7 @@ class HolderSocket extends EventEmitter {
   // a standby still holding this socket keeps it listening — so the claimant's
   // listen fails, it asks us to release again, and neither side ever wins.
   closeStandby() {
+    this._released = true;
     if (!this._standby) return;
     try { this._standby.kill("SIGKILL"); } catch { }
     this._standby = null;
@@ -627,6 +649,27 @@ function holderPidOn(port) {
     if (/\brun-service\b/.test(psOf(ppid))) return holderVerdict(port, ppid);
   }
   return pid;
+}
+
+// `ps` exiting 1 is its answer (no such pid); any other failure is a look that never happened.
+const couldNotLook = (e) => e.status !== 1;
+
+// Every gap-relay listening on <port> but `except` and ourselves, matched as its
+// script path: "gap-relay" elsewhere in a command line may be an install path.
+// lsof exits 1 on any error and still prints what it found, and a completed scan
+// includes us, so any throw is a failed look. One `ps` for all the pids.
+function relaysOn(port, except) {
+  let out = "", failed;
+  try {
+    out = probe("lsof", ["-nP", "-t", `-iTCP@${lsofAddr()}:${port}`, "-sTCP:LISTEN"]);
+  } catch (e) { failed = e; out = String(e.stdout || ""); }
+  const pids = out.trim().split("\n").map(Number)
+    .filter((p) => Number.isInteger(p) && p > 1 && !except.includes(p) && p !== process.pid);
+  let rows = "";
+  try { if (pids.length) rows = probe("ps", ["-p", pids.join(","), "-o", "pid=,command="]); }
+  catch (e) { if (couldNotLook(e)) failed = e; }
+  const relays = [...rows.matchAll(/^ *(\d+) .*\/bin\/gap-relay\.mjs(?:\s|$)/gm)].map((m) => Number(m[1]));
+  return { relays, failed };
 }
 
 // Another `run-service` that already holds this address, older than us.

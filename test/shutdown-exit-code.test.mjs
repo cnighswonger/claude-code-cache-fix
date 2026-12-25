@@ -474,10 +474,11 @@ describe("SIGTERM exit code", () => {
     const expr = /const budgetMs = handedOff\n?[\s\S]*?;\n/.exec(src)?.[0];
     assert.ok(expr, "the drain budget is no longer chosen here — this tests nothing");
 
-    const pick = (handedOff, env) => {
+    const pick = (handedOff, env, orphaned = false) => {
       // eslint-disable-next-line no-new-func
-      return Function("handedOff", "process", `${expr} return budgetMs;`)(handedOff, { env });
+      return Function("handedOff", "orphaned", "process", `${expr} return budgetMs;`)(handedOff, orphaned, { env });
     };
+    assert.ok(pick(false, {}, true) >= 600_000, "nobody waits on an orphan's exit either");
     assert.equal(pick(false, {}), 5_000,
       "a SUPERVISED stop no longer uses the 5s it was measured for — systemd waits " +
       "serially there, so a longer grace is downtime");
