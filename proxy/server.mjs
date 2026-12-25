@@ -857,16 +857,15 @@ const HANDED_DOWN = {
 delete process.env.LISTEN_FDS;
 delete process.env.LISTEN_PID;
 
-// RELEASING IS A LINEAGE-WIDE FACT, and this guard is DEFENCE IN DEPTH rather
-// than the fix for a live defect — the first version of this comment said
-// otherwise and was wrong.
+// RELEASING IS A LINEAGE-WIDE FACT: a holder stops on the release line, so it
+// leaves before its draining child, and this guard stops that child healing.
 //
 // What was measured: nine stray holders on the work Mac were told to release and
 // nine were back on the same ports in 23 seconds. I attributed that to this
 // timer not seeing `releasing`. Re-measured afterwards and the attribution does
-// not hold: on current code the child ALWAYS dies before its holder (0 samples
+// not hold: on that code the child ALWAYS died before its holder (0 samples
 // of the reverse across 200 at 50ms), because forward() signals the child and
-// the holder only settles on its exit. The nine were 4-27h old and predate
+// the holder then settled only on its exit. The nine were 4-27h old and predate
 // today's SIGHUP handler, so SIGHUP took node's DEFAULT and killed them without
 // telling their children — the orphans then self-healed, correctly.
 //
@@ -877,6 +876,8 @@ delete process.env.LISTEN_PID;
 let releasingPort = false;
 // Only SIGUSR2 sets this: SIGHUP cannot say a successor is serving, because every stop sends it too.
 let handoverRelease = false;
+// A drain under a live holder, which places our successor: that one heals for itself.
+let drainingUnderHolder = false;
 
 function inheritedFd() {
   if (!(HANDED_DOWN.fds >= 1)) return null;
@@ -1505,13 +1506,15 @@ function exitWithParent() {
   // that legitimately changes on every handover.
   const heldBy = process.env.CACHE_FIX_HELD_BY;
   const advertised = process.env.CACHE_FIX_HELD_PORT;
-  setInterval(() => {
+  const healTick = setInterval(() => {
     // Two facts, both free, and no probe: the marker outlives the holder
     // because it is our own environment, while our ppid moves to 1 the instant
     // the holder dies. The two disagreeing IS the orphaning. `born` is no
     // longer consulted — it could not tell a dead holder from a predecessor
     // that exited on purpose.
     if (releasingPort) return;          // asked to let go: do not resurrect the lineage
+    // Looked for while the holder still lives: after a stop nothing serves, and we would start it again.
+    if (drainingUnderHolder && successorServing(advertised)) { clearInterval(healTick); return; }
     if (!heldBy || heldBy === String(process.ppid)) return;
     // The holder is gone and every session on this box has HTTPS_PROXY baked at
     // exec — they cannot be re-pointed, so the address must get an owner back.
@@ -1718,6 +1721,7 @@ if (invokedAsScript) {
     // next child on the descriptor it never let go of.
     const heldByLiveHolder = !!process.env.CACHE_FIX_HELD_BY
       && process.env.CACHE_FIX_HELD_BY === String(process.ppid);
+    drainingUnderHolder = heldByLiveHolder;
     const askForSuccessor = active.inheritedSocket && !releasing && !heldByLiveHolder;
     // WHETHER ONE ACTUALLY STARTED, which is not the same question as whether we
     // wanted one. The announcement below used to be keyed on the WANT, so a
