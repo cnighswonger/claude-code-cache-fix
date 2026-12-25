@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- **The forced-close line now says what it cut.** `cut N in-flight request(s)` did not tell a reply still delivering from one silent for minutes, so the line now adds the time since the proxy last wrote to the cut replies (`quiet 0.1-6.0s`), their routes without query strings, and `owed N at the start`. The `drained clean` line ends with the same count, so "nothing was owed" and "everything owed finished" no longer read alike.
+
 - **A refused fd-3 handover no longer makes the proxy claim it handed the socket on.** `inheritedSocket` was computed from "handover was attempted", not "handover succeeded", so a proxy that was refused fd 3 and fell back to binding its own port still advertised an inherited socket. On `SIGTERM` it then spawned a successor pointed at the same unservable descriptor and exited `75` — telling the supervisor a successor holds the socket — while the port it actually served was released with nobody on it. Exits `0` now, spawns nothing, and leaves no orphan.
 
 - **A dead log reader no longer kills the supervisor or the relay.** The proxy gained an EPIPE swallower after a measured 27-minute outage; the launcher's holder and the gap relay share the same pipe and never got one, so the same killed reader took down the process whose whole job is to put the proxy back. Both now install stream `'error'` listeners, as does the proxy in reverse mode, where its own guard had been attached only when forward mode was active. The interactive wrapper deliberately keeps the old behaviour — a foreground producer whose consumer dies should end.
