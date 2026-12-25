@@ -1,4 +1,5 @@
 import http from "node:http";
+import net from "node:net";
 import { createHash } from "node:crypto";
 import https from "node:https";
 import { pathToFileURL, URL } from "node:url";
@@ -731,6 +732,20 @@ export function createProxyServer() {
   // shutdown() the moment it begins.
   srv._live = live;
   srv._draining = false;
+  // From Node 19 close() runs this sweep, and node's own takes a reply still
+  // flushing and, on 26, a connection yet to send its first request. Bun keeps
+  // its own: its sockets never emit 'close', so nothing would leave `parked`.
+  if (srv instanceof net.Server) {
+    const parked = new Map(); // socket -> bytesRead when its last request ended
+    srv.on("connection", (s) => s.once("close", () => parked.delete(s)));
+    // Not at the reply's finish: that can come with the request body still on its way.
+    srv.on("request", (req) => req.on("end", () => parked.set(req.socket, req.socket.bytesRead)));
+    srv.closeIdleConnections = () => {
+      const busy = new Set([...live].map((res) => res.req.socket));
+      // A socket that has read since its last request ended has begun its next one.
+      for (const [s, read] of parked) if (!busy.has(s) && s.bytesRead === read) s.destroy();
+    };
+  }
   return srv;
 }
 
