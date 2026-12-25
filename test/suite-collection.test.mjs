@@ -61,6 +61,16 @@ test("no test file declares cases behind a collection-time condition", () => {
     `which the runner reports.`);
 });
 
+// A race's losing timer, left ref'd, holds the file's process open after its last case.
+test("the held-port file unrefs its HUNG race timers", () => {
+  const src = stripComments(readFileSync(join(testDir, "proxy-held-port.test.mjs"), "utf8"));
+  const timers = [...src.matchAll(/setTimeout\(\(\) => r\("HUNG"\), [^)]+\)(\.unref\(\))?/g)];
+  assert.ok(timers.length > 0, "no HUNG race timer found, so this guards nothing");
+  const refd = timers.filter((m) => !m[1])
+    .map((m) => `line ${src.slice(0, m.index).split("\n").length}: ${m[0]}`);
+  assert.deepEqual(refd, [], `ref'd race timers: ${refd.join(" | ")}`);
+});
+
 // A WAIT WITH NO DEADLINE CANNOT FAIL — it hangs, and `node --test` has no
 // default test timeout, so the case never reports, the file never finishes, and
 // the job idles to the runner's cap with every check still "in progress".
@@ -1163,14 +1173,4 @@ test("the suite derives its parallelism from the machine", () => {
       `${f} sizes a describe by something other than CONCURRENCY (or a serial 1). ` +
       `Concurrency values seen: ${JSON.stringify(uses)}`);
   }
-});
-
-// A race's losing timer, left ref'd, holds the file's process open after its last case.
-test("the held-port file unrefs its HUNG race timers", () => {
-  const src = stripComments(readFileSync(join(testDir, "proxy-held-port.test.mjs"), "utf8"));
-  const timers = [...src.matchAll(/setTimeout\(\(\) => r\("HUNG"\), [\d_]+\)(\.unref\(\))?/g)];
-  assert.ok(timers.length > 0, "no HUNG race timer found, so this guards nothing");
-  const refd = timers.filter((m) => !m[1])
-    .map((m) => `line ${src.slice(0, m.index).split("\n").length}: ${m[0]}`);
-  assert.deepEqual(refd, [], `ref'd race timers: ${refd.join(" | ")}`);
 });
