@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- **A stop no longer cuts off a reply that was finished but not yet delivered.** Node's `http` `close()` counts a reply as idle once `end()` has been called, so a slow reader lost the rest of it while the log said `drained clean`, and on Node 26 it also closed a connection that had not sent its first request yet. The proxy now stops accepting without that sweep and closes only the connections that are idle.
+- **A stop no longer cuts off a reply that was finished but not yet delivered.** Node's `http` `close()` counts a reply as idle once `end()` has been called, so a slow reader lost the rest of it while the log said `drained clean`, and on Node 26 it also closed a connection that had not sent its first request yet. The proxy now replaces that sweep with its own, which closes only the connections that are idle.
 
 - **A refused fd-3 handover no longer makes the proxy claim it handed the socket on.** `inheritedSocket` was computed from "handover was attempted", not "handover succeeded", so a proxy that was refused fd 3 and fell back to binding its own port still advertised an inherited socket. On `SIGTERM` it then spawned a successor pointed at the same unservable descriptor and exited `75` — telling the supervisor a successor holds the socket — while the port it actually served was released with nobody on it. Exits `0` now, spawns nothing, and leaves no orphan.
 

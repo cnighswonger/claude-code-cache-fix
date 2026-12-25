@@ -167,7 +167,7 @@ describe("SIGTERM exit code", () => {
   // against a proxy that never sent the header.
   //
   // AND THE CONNECTION MUST BE BUSY WHEN THE DRAIN STARTS. An IDLE keep-alive is
-  // closed by the proxy's sweep at the stop, so a fixture that signals between
+  // closed by node itself at server.close(), so a fixture that signals between
   // requests measures nothing — its socket is simply gone and the second request
   // gets no answer at all. Measured on 18.20.8 / 20.20.2 / 24.11.1 with a
   // request in flight across close():
@@ -214,8 +214,8 @@ describe("SIGTERM exit code", () => {
 
       // A RELAYED POST, not a GET on a made-up path: /v1/slow is a 404 the proxy
       // answers instantly, so the connection would be idle again when the signal
-      // lands and the sweep would close it: the fixture would then measure the
-      // sweep, not the header. Measured that way first, and it is why this is a POST.
+      // lands and node would close it for us — the fixture would then measure
+      // node, not us. Measured that way first, and it is why this is a POST.
       const body = JSON.stringify({ model: "claude-3", messages: [{ role: "user", content: "x" }] });
       const inflight = new Promise((resolve) => {
         let buf = "";

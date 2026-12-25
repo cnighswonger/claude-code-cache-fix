@@ -874,14 +874,14 @@ describe("close() after an external server.close()", () => {
     const handle = await startProxy({ port: 0, watch: false });
     const boom = new Error("disk on fire");
     boom.code = "EIO";
-    const real = handle.server._unbind;
-    handle.server._unbind = (cb) => cb(boom);
+    const real = handle.server.close.bind(handle.server);
+    handle.server.close = (cb) => cb(boom);
     try {
       await assert.rejects(() => handle.close(), /disk on fire/,
         "the ERR_SERVER_NOT_RUNNING exemption swallowed a genuine close failure");
     } finally {
       // The stub never closed anything, so the listener is still up.
-      handle.server._unbind = real;
+      handle.server.close = real;
       await new Promise((r) => real(r));
     }
   });
