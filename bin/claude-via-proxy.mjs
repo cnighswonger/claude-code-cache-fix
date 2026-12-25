@@ -11,7 +11,6 @@ import net from "node:net";
 import { EventEmitter } from "node:events";
 import { getSystemErrorName } from "node:util";
 import { bundleUsable, carriesOurCA, salvageBundle } from "./ca-trust.mjs";
-import { handoverEnv, handoverEnvPath } from "./handover-env.mjs";
 import { sourceFingerprintSync } from "../proxy/source-fingerprint.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -161,15 +160,7 @@ class HolderSocket extends EventEmitter {
         // started: every deploy hands the port on, and a successor that skipped
         // it left the address with nothing behind the proxy again.
         this.openStandby();
-        // THE DEAD HOLDER'S STANDBY, retired without a cut. Nothing releases it
-        // on this path, and a second armed acceptor on one socket is the 60-of-125
-        // reset shape. SIGHUP closes its server and lets what it carries finish;
-        // we hold the socket, so closing it opens no window. A proxy is never
-        // signalled here, only a gap-relay that is not ours. AFTER `listening`:
-        // the scan shells out, and connections that arrive meanwhile queue with
-        // nobody accepting, on every deploy, including the ones that find nothing.
         queueMicrotask(() => this.emit("listening"));
-        setImmediate(() => this.retireRelays());
         return this;
       }
       try { adopted.close(); } catch { }
@@ -262,25 +253,6 @@ class HolderSocket extends EventEmitter {
     queueMicrotask(() => this.emit("listening"));
     return this;
   }
-  // Repeated until one scan completes: a probe that could not look answers
-  // nothing, and the dead holder's standby would stay on the socket for good.
-  // The pause doubles, because each hung probe blocks this process.
-  retireRelays(pause = 1_000, warned = false) {
-    // RELEASED: a successor may have placed ITS standby on this socket, so look
-    // again only once openStandby() has put us back in service.
-    if (!this._released) {
-      // Our own relays as they are NOW: both are replaced while we serve.
-      const { relays, failed } = relaysOn(this._port, [this._standby?.pid, this._gap?.pid]);
-      for (const p of relays) { try { process.kill(p, "SIGHUP"); } catch { } }
-      if (!failed) return;
-      const absent = failed.code === "ENOENT";
-      if (!warned) warn(`[cache-fix] ${this._port}: could not look for a dead holder's standby ` +
-                        `(${failed.code || `exit ${failed.status}`}), ${absent ? "giving up" : "trying again"}\n`);
-      if (absent) return;
-      warned = true;
-    }
-    setTimeout(() => this.retireRelays(Math.min(pause * 2, 30_000), warned), pause).unref();
-  }
   // A SECOND handle on the same port, listening, alive only while no child is.
   //
   // The holder's own handle must never listen: `uv_listen()` installs libuv's
@@ -371,7 +343,6 @@ class HolderSocket extends EventEmitter {
   // lineage dies, and two acceptors on one descriptor is the failure the gap
   // already taught us (60 of 125 reset).
   openStandby() {
-    this._released = false;
     if (this._standby || !this._handle) return;
     const fd = this._handle.fd;
     if (typeof fd !== "number" || fd < 0) return;
@@ -429,7 +400,6 @@ class HolderSocket extends EventEmitter {
   // a standby still holding this socket keeps it listening — so the claimant's
   // listen fails, it asks us to release again, and neither side ever wins.
   closeStandby() {
-    this._released = true;
     if (!this._standby) return;
     try { this._standby.kill("SIGKILL"); } catch { }
     this._standby = null;
@@ -553,19 +523,10 @@ function holderVerdict(port, pid) {
   return same !== false ? "holder" : pid;
 }
 
-// One of our listeners in `ps`, by the NAME of an entry point we launch or the npm
-// shim; not any .mjs under a bin/ or proxy/, which signals another package's script.
-// test/proc-helpers.mjs OURS is a different rule for a different job (a test's sweep).
-const OUR_CMD = /(?:^|[\s/])(?:proxy\/server\.mjs|bin\/(?:claude-via-proxy|gap-relay)\.mjs|cache-fix-proxy)(?:\s|$)/;
-// `ps` exiting 1 is its answer (no such pid); any other failure is a look that never happened.
-const couldNotLook = (e) => e.status !== 1;
-
 // Returns "holder" when the owner is a holder of ours (nothing to do), a pid
-// when it is something of ours we may ask to stop, "stranger" when listeners
-// are there and none is ours (a FAILURE: it is never signalled, and null would
-// exit 0), or null when we cannot tell — and NULL MEANS LEAVE IT ALONE.
-// Signalling a pid we did not identify is how a deploy comes to kill an
-// unrelated service that happened to be on the port.
+// when it is something else we may ask to stop, or null when we cannot tell —
+// and NULL MEANS LEAVE IT ALONE. Signalling a pid we did not identify is how a
+// deploy comes to kill an unrelated service that happened to be on the port.
 function holderPidOn(port) {
   let out = "";
   try {
@@ -594,30 +555,21 @@ function holderPidOn(port) {
   // watcher does NOT reach here — it calls codeFingerprint() only; an earlier
   // version of this sentence said it did.)
   //
-  // A miss stays a miss: the cache records it as "" so the second reader draws
-  // the same conclusion instead of re-asking a question already answered.
-  // `unread` marks a miss that is not "the pid went away".
+  // A miss stays a miss: `ps` failing for a pid means it went away between lsof
+  // and now, and the cache records that as "" so the second reader draws the
+  // same conclusion instead of re-asking a question already answered.
   const cmdOf = new Map();
-  let unread = false;
   const psOf = (pid) => {
     if (!cmdOf.has(pid)) {
       let c = "";
-      try { c = probe("ps", ["-p", String(pid), "-o", "command="]); }
-      catch (e) { unread ||= couldNotLook(e); }
+      try { c = probe("ps", ["-p", String(pid), "-o", "command="]); } catch { c = ""; }
       cmdOf.set(pid, c);
     }
     return cmdOf.get(pid);
   };
-  // OURS BY COMMAND LINE, before anything below can name a pid to signal. An
-  // unreadable one (`ps` timed out, the pid went away) is "cannot tell".
-  const mine = pids.filter((p) => OUR_CMD.test(psOf(p)));
-  for (const p of mine) {
+  for (const p of pids) {
     if (/\brun-service\b/.test(psOf(p))) return holderVerdict(port, p);
   }
-  // The unread pid may be the holder: naming the listener behind it would send
-  // the deploy to SIGHUP a holder that could have handed the port on.
-  if (unread) return null;
-  if (!mine.length) return pids.some((p) => psOf(p) !== "") ? "stranger" : null;
   // NOT THE STANDBY, unless it is all there is. lsof returns ascending pid order
   // and the standby is spawned at bind — before the first proxy child — so it is
   // always pids[0]. Measured consequence: a holder SIGKILLed while its child
@@ -628,8 +580,8 @@ function holderPidOn(port) {
   // standby must still be releasable, so it stays eligible when nothing else is.
   // An empty answer means the pid is gone, which is not "a real proxy" — the
   // old code reached the same verdict through its catch.
-  const real = mine.filter((p) => !/gap-relay/.test(psOf(p)));
-  const pid = (real.length ? real : mine)[0];
+  const real = pids.filter((p) => { const c = psOf(p); return c !== "" && !/gap-relay/.test(c); });
+  const pid = (real.length ? real : pids)[0];
   // A holder of ours is running the `run-service` SUBCOMMAND. Nothing weaker
   // works: the rule was "names our launcher and is not server.mjs", and the
   // incumbent a real deploy meets is
@@ -656,46 +608,25 @@ function holderPidOn(port) {
   let cmd = "";
   try {
     cmd = probe("ps", ["-p", String(pid), "-o", "ppid=,command="]);
-  } catch (e) { return couldNotLook(e) ? null : pid; }
+  } catch { return pid; }
   // THE SAME SENTENCE AS ITS TWO SIBLINGS, and it was the one left ungated when
   // they were fixed: "names run-service" is not "is running our code", and the
   // difference is what makes a deploy a deploy instead of a no-op.
   //
-  // NEARLY UNREACHABLE: the loop above tests every pid and `pid` comes from that
-  // same array, so this needs `ps` to answer differently here. No test drives
-  // it; gating it costs one comparison.
+  // NEARLY UNREACHABLE, and the one path is nameable: the loop above tests every
+  // pid and `pid` comes from that same array, so this is only reached when `ps`
+  // throws for it there (fork pressure) and succeeds here. No test drives it;
+  // gating it costs one comparison. An earlier comment called the reachability
+  // unestablished on the strength of a write-probe whose CONTROL also recorded
+  // nothing — void, not negative. Reading settled it.
   if (/\brun-service\b/.test(cmd)) return holderVerdict(port, pid);
   const ppid = Number(cmd.trim().split(/\s+/)[0]);
   if (Number.isInteger(ppid) && ppid > 1) {
-    // Through the same cache: an empty answer for a gone parent falls through.
-    // A parent `ps` could not look at may be the holder, so nobody is named.
+    // Through the same cache: an empty answer is "parent gone", which falls
+    // through exactly as the old catch did.
     if (/\brun-service\b/.test(psOf(ppid))) return holderVerdict(port, ppid);
-    if (unread) return null;
   }
   return pid;
-}
-
-// Every gap-relay LISTENing on <port> but `except` and ourselves: every process
-// holding an adopted socket is in lsof's answer, this one included. The relay is
-// matched as its SCRIPT path, not the word: "gap-relay" anywhere in a command
-// line is also an install path that merely contains it.
-//
-// `failed` is set when the scan could not look. lsof exits 1 on any error it hit
-// and still prints the pids it found, and this process is itself in a completed
-// one, so any lsof throw is that. One `ps` for all, so a scan blocks for at most
-// two probe timeouts.
-function relaysOn(port, except) {
-  let out = "", failed;
-  try {
-    out = probe("lsof", ["-nP", "-t", `-iTCP@${lsofAddr()}:${port}`, "-sTCP:LISTEN"]);
-  } catch (e) { failed = e; out = String(e.stdout || ""); }
-  const pids = out.trim().split("\n").map(Number)
-    .filter((p) => Number.isInteger(p) && p > 1 && !except.includes(p) && p !== process.pid);
-  let rows = "";
-  try { if (pids.length) rows = probe("ps", ["-p", pids.join(","), "-o", "pid=,command="]); }
-  catch (e) { if (couldNotLook(e)) failed = e; }
-  const relays = [...rows.matchAll(/^ *(\d+) .*\/bin\/gap-relay\.mjs(?:\s|$)/gm)].map((m) => Number(m[1]));
-  return { relays, failed };
 }
 
 // Another `run-service` that already holds this address, older than us.
@@ -981,7 +912,7 @@ function holdPort(rest) {
       // child are still holding it.
       try { holder.closeStandby(); } catch { }
       // Set in the spawn gate below, once the successor exists and we have
-      // SIGHUP'd our child: from there the handover is announced and this holder
+      // signalled our child: from there the handover is announced and this holder
       // is leaving, so a late 'error' has nothing to recover into and may only
       // report.
       let left = false;
@@ -1047,21 +978,8 @@ function holdPort(rest) {
           // 9901."
           //
           // We are bound to the number, so there is nothing to guess.
-          env: { ...handoverEnv(process.env), CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1",
+          env: { ...process.env, CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1",
                  CACHE_FIX_PROXY_PORT: String(holder._port || port),
-                 // AND THE BIND: the successor ADOPTS this socket, so a bind from
-                 // the file cannot move it but would still relabel _host, and every
-                 // downstream name (HELD_HOST, the proxy child, /health) with it.
-                 CACHE_FIX_PROXY_BIND: bindAddr(),
-                 // AND THE PATH TO THE FILE, or the file moves its own trust
-                 // anchor: a CACHE_FIX_HANDOVER_ENV written there points every
-                 // later handover somewhere else, and since absence means
-                 // inherit, reverting the original file cannot take it back.
-                 CACHE_FIX_HANDOVER_ENV: handoverEnvPath(),
-                 // AND A HOLDER IS NOT A STANDBY. openGap() sheds HOLDER_TREE and
-                 // HELD_BY the same way; this one only became reachable when the
-                 // env above stopped being ours alone.
-                 CACHE_FIX_STANDBY: undefined,
                  CACHE_FIX_EXIT_WITH_PARENT: "0" },
         });
         // WE LEAVE WHEN THE SUCCESSOR EXISTS, not when we have asked for one.
@@ -1091,19 +1009,7 @@ function holdPort(rest) {
         // mutually exclusive, so nothing reaches recovery after departure today;
         // it is kept so a future reordering cannot quietly re-arm a holder that
         // has already handed the address on.
-        // SIGUSR2 IS THE HANDOVER'S OWN WORD, and it has to be its own: this
-        // block rewrites every stop to SIGHUP, so SIGHUP cannot also mean "a
-        // successor is already serving". The proxy picks its drain budget on
-        // the difference — 5 s where a supervisor waits serially, half an hour
-        // where nothing waits on it at all.
-        //
-        // SAFE ONLY BECAUSE `child` IS ALWAYS OURS. A proxy with no SIGUSR2
-        // handler takes node's default and dies outright, cutting everything
-        // with no drain — the hazard deploy.sh guards with a holder_tree check
-        // before signalling a holder it did not start. Here the only assignment
-        // that creates a child spawns SERVER_PATH from beside this file, so it
-        // cannot predate the handler. Adopting a proxy we did not spawn would
-        // make this line fatal.
+        // The child gets SIGUSR2, not the stop's SIGHUP, so it knows a successor serves (`child` is our own spawn).
         successor.once("spawn", () => {
           // The child under us keeps serving until IT is replaced by the
           // successor's own child; nothing here interrupts the accept path.
@@ -1323,9 +1229,6 @@ function holdPort(rest) {
           `${spawningHash.slice(0, 12)}); this restart picks it up\n`);
       }
       bootedHash = spawningHash;
-      // Re-read at EVERY proxy spawn (watch swap, restart), not only at a SIGUSR2, and
-      // before closeGap(): a slow read must not sit in the window with nothing accepting.
-      const fileEnv = handoverEnv(process.env);
       // The gap listener must let go before the child can listen on the
       // inherited fd: two handles may BIND one port, but only one may LISTEN —
       // measured, holding it across the spawn gave "socket handover refused
@@ -1364,11 +1267,7 @@ function holdPort(rest) {
         // holder's own lsof probes (which DO honour bindAddr) could not see it
         // either. config.bind also feeds /health's upstream_is_self, so the
         // loop check was answering about an address we do not serve.
-        // The file's pins repeat the successor's (a self-healed holder inherits this env),
-        // except EXIT_WITH_PARENT: the child keeps this holder's own, never a file's.
-        env: { ...fileEnv, CACHE_FIX_PROXY_PORT: "0", CACHE_FIX_PROXY_BIND: bindAddr(),
-               CACHE_FIX_HANDOVER_ENV: handoverEnvPath(), CACHE_FIX_STANDBY: undefined,
-               CACHE_FIX_EXIT_WITH_PARENT: process.env.CACHE_FIX_EXIT_WITH_PARENT,
+        env: { ...process.env, CACHE_FIX_PROXY_PORT: "0", CACHE_FIX_PROXY_BIND: bindAddr(),
                CACHE_FIX_HELD_PORT: String(holder._port || port), CACHE_FIX_HELD_BY: String(process.pid),
                // OUR OWN BYTES, so the holder's version is observable instead of
                // inferred. The proxy already publishes proxy_tree and a checker
@@ -1439,23 +1338,7 @@ function holdPort(rest) {
         if (!retired && line.includes("releasing the listening socket")) {
           retired = true;
           if (child === me) child = null;
-          // A STOP ENDS HERE, NOT AT THE CHILD'S EXIT. The proxy has just closed
-          // its listening socket; from this line it owns nothing but the replies
-          // it still owes. Waiting for those is what forced a ceiling onto the
-          // child — it could not afford patience while a stop was blocked on it.
-          // Its budget keys on being held (server.mjs `unwaited`), so the two
-          // cannot be separated.
-          //
-          // Two cross-file invariants make the orphaned drainer safe, and
-          // nothing else records either:
-          //   - a released proxy must not resurrect the lineage
-          //     (server.mjs `if (releasingPort) return`), or the orphan returns
-          //     as a rival holder
-          //   - it must exit 0, not 75. A launchd agent with
-          //     `KeepAlive = { SuccessfulExit = false }` restarts a non-zero exit
-          //
-          // reclaim() and spawnWhenReady() below already return early while
-          // stopping, so this returns past nothing.
+          // A stop ends at the release, not at the child's exit, so a held proxy can finish its replies.
           if (stopping) return settle(0);
           // "(handed off)" means the proxy already put its own successor on the
           // socket before announcing, and that successor is serving right now.
@@ -1541,11 +1424,7 @@ function holdPort(rest) {
         // bookkeeping, not an event. Respawning here would put a second proxy
         // beside the one that replaced it.
         //
-        // But a retiring proxy is STILL what a shutdown is waiting on when the
-        // holder was signalled while it drained. Returning unconditionally left
-        // `settle()` uncalled, so the holder never resolved and never exited —
-        // measured on the personal Mac: the suite hung for 25 minutes with five
-        // run-service holders alive after their SIGTERM.
+        // A stopping holder has normally settled on the release line already, and settling again is harmless.
         if (retired) return stopping ? settle(code) : undefined;
         childPort = 0;
         if (child === me) child = null;
@@ -1715,14 +1594,10 @@ function holdPort(rest) {
     // reach this path when our own bind lost — and we identify the incumbent
     // before signalling, so a second run-service against a healthy holder exits
     // 0 rather than churning it.
-    const takeOver = (asks = 1) => {
-      // takeOver() asks again on a look that could not tell, three asks in all;
-      // release() below looks once.
-      const askAgain = () => asks < 3 ? void setTimeout(takeOver, 500, asks + 1) : leaveAlone();
+    const takeOver = () => {
       const incumbent = holderPidOn(port);
       if (incumbent === "holder") return settle(0);   // ours already; nothing to do
-      if (incumbent === "stranger") return leaveAlone(incumbent);
-      if (!incumbent) return askAgain();
+      if (!incumbent) return settle(0);               // cannot identify it: leave it alone
       // ASK A HOLDER TO HAND THE PORT ON RATHER THAN DROP IT.
       //
       // A holder can spawn our replacement itself and pass it this very socket,
@@ -1734,11 +1609,7 @@ function holdPort(rest) {
       let argv = "";
       try {
         argv = probe("ps", ["-o", "command=", "-p", String(incumbent)]);
-      } catch (e) {
-        // COULD NOT LOOK IS NOT "NOT A HOLDER": the release route below leaves
-        // the port unowned. Ask again, then leave it alone.
-        if (couldNotLook(e)) return askAgain();
-      }
+      } catch { }
       if (argv.includes("run-service")) {
         try { process.kill(incumbent, "SIGUSR2"); } catch { return settle(0); }
         // Confirm it actually happened. An incumbent too old to know SIGUSR2
@@ -1758,25 +1629,12 @@ function holdPort(rest) {
       release();
     };
 
-    // The two answers that leave the port alone, said once here rather than
-    // in the polled holderPidOn(). A stranger fails (1). An unreadable incumbent
-    // exits 0 so a healthy holder of ours under fork pressure does not fail a
-    // start, and says so, since that 0 otherwise reads as "already running it".
-    const leaveAlone = (verdict) => {
-      warn(verdict === "stranger"
-        ? `[cache-fix] ${port} is held by a process that is not one of ours; leaving it alone\n`
-        : `[cache-fix] ${port}: could not identify its holder; leaving the port ` +
-          `alone. If this was a deploy, it may NOT have taken effect.\n`);
-      return settle(verdict === "stranger" ? 1 : 0);
-    };
-
     // The older route: ask the incumbent to let go, then bind what it drops.
     // Whatever arrives here cannot hand a socket on, so the port is unowned for
     // as long as our child takes to boot.
     const release = () => {
       const incumbent = holderPidOn(port);
-      if (incumbent === "holder") return settle(0);
-      if (incumbent === "stranger" || !incumbent) return leaveAlone(incumbent);
+      if (incumbent === "holder" || !incumbent) return settle(0);
       try { process.kill(incumbent, "SIGHUP"); } catch { return settle(0); }
       // Retry the bind until it lands. The incumbent drains first, so this is
       // not a fixed wait — a busy proxy takes longer and we simply keep asking.
@@ -1795,7 +1653,7 @@ function holdPort(rest) {
         if (Date.now() - asked > 500) {
           asked = Date.now();
           const still = holderPidOn(port);
-          if (Number.isInteger(still)) { try { process.kill(still, "SIGHUP"); } catch { } }
+          if (still && still !== "holder") { try { process.kill(still, "SIGHUP"); } catch { } }
         }
         if (Date.now() > deadline) {
           process.stderr.write(
