@@ -120,26 +120,34 @@ describe("SIGTERM exit code", () => {
         "content-length: 2\r\n\r\n{}"));
       c.on("data", (d) => { firstLine = firstLine ?? String(d).split("\r\n")[0]; });
       c.on("error", (e) => (err = err || e.code));
-      // Let the request reach the hung upstream, then stop.
+      // A second one a few ms later: two silences that differ, but not in tenths.
+      await new Promise((r) => setTimeout(r, 5));
+      const c2 = net.connect(p, "127.0.0.1", () => c2.write(
+        "POST /v1/messages HTTP/1.1\r\nHost: x\r\ncontent-length: 2\r\n\r\n{}"));
+      c2.on("error", () => {});
+      // Let the requests reach the hung upstream, then stop.
       await new Promise((r) => setTimeout(r, 500));
       const exited = exitOf(proc);
       proc.kill("SIGTERM");
       await exited;
       await new Promise((r) => setTimeout(r, 300));
       c.destroy();
+      c2.destroy();
 
       // AND THAT THE COUNT SAW IT. This is the only fixture that drives the
       // destroy arm — headers never sent, because upstream never answered — so
       // without this assertion `destroyed++` is untested end to end. Measured:
       // deleting `destroyed++`, and folding the destroy branch into `ended`,
       // both left the suite green before this line existed.
-      assert.match(stderr(), /cut 1 in-flight request\(s\) after 5s \(0 mid-response, 1 before headers\)/,
-        `the forced close miscounted the never-answered request; stderr was:\n${stderr()}`);
-      // Nothing was ever written to it, so its silence dates from its arrival.
-      const quiet = / quiet (\d+\.\d)s routes: \/v1\/messages=1, owed 1 at the start\n/.exec(stderr());
+      assert.match(stderr(), /cut 2 in-flight request\(s\) after 5s \(0 mid-response, 2 before headers\)/,
+        `the forced close miscounted the never-answered requests; stderr was:\n${stderr()}`);
+      // Nothing was ever written to them, so their silence dates from arrival.
+      const quiet = / quiet (\d+\.\d)(?:-\d+\.\d)?s routes: \/v1\/messages=2, owed 2 at the start\n/.exec(stderr());
       assert.ok(Number(quiet?.[1]) >= 5,
-        `the line does not say how long the cut request had been silent, on which route, ` +
+        `the line does not say how long the cut requests had been silent, on which route, ` +
         `or what was owed; stderr was:\n${stderr()}`);
+      assert.doesNotMatch(stderr(), / quiet (\d+\.\d)-\1s /,
+        `one value in tenths was printed as a range; stderr was:\n${stderr()}`);
 
       assert.ok(firstLine === null || !/^HTTP\/1\.[01] 2\d\d/.test(firstLine),
         `the shutdown answered a never-started response with ${JSON.stringify(firstLine)} — ` +
@@ -545,9 +553,9 @@ describe("SIGTERM exit code", () => {
   it("the drain route tally never writes userinfo or a query string", () => {
     assert.equal(drainRoute("/v1/messages?beta=true&tok=SECRET"), "/v1/messages");
     assert.equal(drainRoute("http://user:hunter2@example.test/v1/messages?x=1"), "/v1/messages");
-    // Authority-first and fragment shapes, several of them behind a single
-    // leading slash, so a prefix test alone admits them.
-    for (const target of [
+    // Authority-first, fragment, encoded and over-long shapes, several of them
+    // behind a single leading slash, so a prefix test alone admits them.
+    const refused = [
       "//user:hunter2@example.test/v1/messages",
       "ftp://user:hunter2@example.test/v1/messages",
       "example.test:443",
@@ -556,11 +564,19 @@ describe("SIGTERM exit code", () => {
       "/%2F%2Fuser:hunter2@example.test/x",
       "/;user:hunter2@example.test/x",
       "/v1/messages#tok=hunter2",
+      "/http://example.test/v1",
+      "/http://user:hunter2?x@example.test/",
+      "/%2F%2Fuser:hunter2%40example.test/x",
+      "/v1/messages%3Ftok=SECRET",
+      `/${"a".repeat(65)}`,
+      "http://example.test//user/x",
       undefined,
-    ]) {
-      assert.equal(drainRoute(target), "?", `${target} was rendered as ${drainRoute(target)}`);
-    }
+    ];
+    assert.deepEqual(refused.filter((t) => drainRoute(t) !== "?").map((t) => `${t} -> ${drainRoute(t)}`), []);
     assert.equal(drainRoute("/a/b/c/d"), "/a/b", "the tally must stay two segments deep");
+    assert.equal(drainRoute("/"), "/");
+    assert.equal(drainRoute("/api/claude_cli/bootstrap?x=1"), "/api/claude_cli");
+    assert.equal(drainRoute(`/v1/${"a".repeat(64)}`), `/v1/${"a".repeat(64)}`);
   });
 
   it("says it cut nothing when it cut nothing, and never calls that idle", () => {

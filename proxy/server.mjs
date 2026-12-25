@@ -633,18 +633,12 @@ export function forcedCloseLine(ended, destroyed, held, budgetMs = 5_000, routes
        + ` (kind unknown; may include CONNECT tunnels and upgrades)\n`;
 }
 
-// A request target as a log line may show it: two path segments and no query
-// string, or "?" for any shape that might carry an authority or a fragment.
+// A request target as a log line may show it: at most two path segments of plain
+// characters and bounded length, with no query string, or else "?".
 export function drainRoute(url) {
-  if (typeof url !== "string") return "?";
-  const abs = parseAbsoluteForm(url);
-  // parseAbsoluteForm knows http and https only, so `//host`, `ftp://` and a
-  // CONNECT authority must not be read as paths.
-  if (!abs && !(url.startsWith("/") && !url.startsWith("//"))) return "?";
-  const path = abs?.pathname ?? url;
-  const route = "/" + path.split("?")[0].split("/").filter(Boolean).slice(0, 2).join("/");
-  // An authority or a fragment can also come through behind a single slash.
-  return /[@#]/.test(route) ? "?" : route;
+  const path = parseAbsoluteForm(url)?.pathname ?? String(url);
+  const route = path.split("?")[0].split("/", 3).join("/");
+  return /^\/(?:[\w.~-]{1,64}(?:\/[\w.~-]{0,64})?)?$/.test(route) ? route : "?";
 }
 
 // SHUTTING DOWN, read by the request handler. server.close() stops ACCEPTS; it
@@ -1862,10 +1856,9 @@ if (invokedAsScript) {
       // to" for a lineage that had a successor waiting.
       const code = handedOff ? 75 : 0;
       const tally = [...routes].sort((a, b) => b[1] - a[1]).map(([r, n]) => `${r}=${n}`).join(" ");
-      // The range, not one value per reply: the line stays short at any count.
-      const lo = Math.min(...quietMs), hi = Math.max(...quietMs);
-      const secs = (ms) => (ms / 1000).toFixed(1);
-      const quiet = !quietMs.length ? "" : lo === hi ? `${secs(lo)}s` : `${secs(lo)}-${secs(hi)}s`;
+      // The range, not one value per reply.
+      const [lo, hi] = [Math.min(...quietMs), Math.max(...quietMs)].map((ms) => (ms / 1000).toFixed(1));
+      const quiet = !quietMs.length ? "" : lo === hi ? `${lo}s` : `${lo}-${hi}s`;
       // getConnections is async, so the announce and the exit both live in its
       // callback. Its error arm passes null rather than 0 — an unknown count
       // must not print as "0 connections still held", which is the one reading
