@@ -8,7 +8,7 @@ import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { OURS, cmdOf, freePort as takePort, listeners, onPort } from "./proc-helpers.mjs";
 
 const launcherPath = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "claude-via-proxy.mjs");
@@ -90,6 +90,26 @@ describe("relay self-identification", () => {
     }
   });
 });
+
+// Preloaded into the carrying case's processes; only a standby relay writes. Its
+// stderr is ignored and it is not our child, so this is what says how it left.
+// "up" with no signal and no exit after it is a SIGKILL, or it still runs.
+function traceStandby() {
+  if (process.env.CACHE_FIX_STANDBY !== "1") return;
+  const note = (s) => require("node:fs").appendFileSync(`${__filename}.log`, `${process.pid} ${s}\n`);
+  const write = process.stderr.write;
+  process.stderr.write = function (s, ...rest) { note(String(s).trimEnd()); return write.call(this, s, ...rest); };
+  process.on("uncaughtExceptionMonitor", (e) => note(e.stack));
+  process.on("exit", (code) => note(`exit ${code}`));
+  for (const sig of ["SIGHUP", "SIGINT", "SIGTERM"]) {
+    process.on(sig, function seen() {
+      note(sig);
+      // Nobody else listens: give the signal its default action back.
+      if (process.listenerCount(sig) === 1) { process.off(sig, seen); process.kill(process.pid, sig); }
+    });
+  }
+  note("up");
+}
 
 describe("holder handover (SIGUSR2)", () => {
   // ONE SWEEP FOR THE FILE, over the ports it used and nobody else's. Reaping
@@ -565,6 +585,12 @@ describe("holder handover (SIGUSR2)", () => {
                      "CACHE_FIX_FALLBACK_PROXIES"]) delete env[k];
     // A port nobody listens on, which is what a stopped privoxy leaves behind.
     if (deadHop) env.CACHE_FIX_FALLBACK_PROXIES = `http://127.0.0.1:${await freePort()}`;
+    const dir = mkdtempSync(join(tmpdir(), "ccf-standby-"));
+    const trace = join(dir, "trace.cjs");
+    writeFileSync(trace, `(${traceStandby})();`);
+    env.NODE_OPTIONS = `${env.NODE_OPTIONS || ""} --require ${JSON.stringify(trace)}`;
+    const standby = () => `Standby: ${JSON.stringify(existsSync(`${trace}.log`)
+      ? readFileSync(`${trace}.log`, "utf8") : "never booted")}; on the port now: ${JSON.stringify(onPort(port))}`;
     // STDERR KEPT. The launcher writes "standby relay gone (…)" precisely for
     // this case, and discarding it made "the standby never spawned" and "the
     // standby never armed" produce the same message — one flake here was
@@ -606,7 +632,7 @@ describe("holder handover (SIGUSR2)", () => {
       // the case cannot tell "it never armed" from "it was never spawned".
       assert.ok(listeners(port).some((p) => /gap-relay/.test(cmdOf(p))),
         `no standby relay is on the port before the kill, so nothing could survive it. ` +
-        `Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
+        `${standby()}. Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
       for (const p of doomed) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
 
       // The standby polls before it arms, so give it the window it asks for.
@@ -615,14 +641,15 @@ describe("holder handover (SIGUSR2)", () => {
       while (got !== "pong" && Date.now() < by) got = await carries();
       assert.equal(got, "pong",
         "with the holder and the proxy both dead the address stopped carrying — a live " +
-        `session whose HTTPS_PROXY points here has nowhere else to go. Launcher stderr: ` +
-        JSON.stringify(err.slice(-300)));
+        `session whose HTTPS_PROXY points here has nowhere else to go. ${standby()}. ` +
+        `Launcher stderr: ${JSON.stringify(err.slice(-300))}`);
     } finally {
       try { holder.kill("SIGKILL"); } catch { }
       for (const p of listeners(port)) { try { process.kill(Number(p), "SIGHUP"); } catch { } }
       await new Promise((r) => setTimeout(r, 300));
       for (const p of listeners(port)) { try { process.kill(Number(p), "SIGKILL"); } catch { } }
       await new Promise((r) => origin.close(r));
+      rmSync(dir, { recursive: true, force: true });
     }
   });
   }

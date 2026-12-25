@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import net from "node:net";
 import { execFileSync, spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
@@ -122,34 +122,40 @@ describe("a holder adopting a dead holder's socket", () => {
     const bin = join(scratch, "owed");
     mkdirSync(bin);
     const lsof = execFileSync("sh", ["-c", "command -v lsof"], { encoding: "utf8" }).trim();
-    // Fails until the release is done, so no look can succeed before it.
+    // The first look stays open until `go`, so the retries are timed from there and
+    // not from the boot. Every look fails until the release is done.
     writeFileSync(join(bin, "lsof"),
-      `#!/bin/sh\n[ -e "${bin}/released" ] && exec "${lsof}" "$@"\n[ -e "${bin}/failed" ] || : > "${bin}/failed"\nexit 2\n`, { mode: 0o755 });
+      `#!/bin/sh\n[ -e "${bin}/released" ] && exec "${lsof}" "$@"\n[ -e "${bin}/go" ] && exit 2\n` +
+      `: > "${bin}/looking"\nuntil [ -e "${bin}/go" ]; do sleep 0.05; done\nexit 2\n`, { mode: 0o755 });
     // A reply in flight holds the released proxy, and so the holder, for 5 s.
     const open = [];
     const upstream = net.createServer((s) => open.push(s));
     await new Promise((r) => upstream.listen(0, "127.0.0.1", r));
     const h = await adopt(join(scratch, "rel", "bin", "claude-via-proxy.mjs"),
-      { env: { PATH: `${bin}:${process.env.PATH}`, CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}` },
+      { env: { PATH: `${bin}:${process.env.PATH}`, CACHE_FIX_PROXY_UPSTREAM: `http://127.0.0.1:${upstream.address().port}`,
+               CACHE_FIX_PROBE_TIMEOUT_MS: "60000" },
         alongside: [join(scratch, "next", "bin", "gap-relay.mjs")] });
     const [relay] = h.others;
     const until = async (f) => { for (const by = Date.now() + 15_000; !f() && Date.now() < by;) await sleep(50); return f(); };
     let req;
     try {
       assert.equal(await serving(h), "");
-      assert.ok(await until(() => existsSync(join(bin, "failed"))), "premise: the first look never ran");
+      assert.ok(await until(() => existsSync(join(bin, "looking"))), "premise: the first look never ran");
       req = http.request({ host: "127.0.0.1", port: h.port, method: "POST", path: "/v1/messages",
         headers: { "content-type": "application/json" } });
       req.on("error", () => {});
       req.end(JSON.stringify({ model: "x", messages: [], stream: true }));
       assert.ok(await until(() => open.length), "premise: the request must be in flight at the release");
+      // Sent while the look blocks the holder, so it is read before any retry.
       h.holder.kill("SIGHUP");
+      writeFileSync(join(bin, "go"), "");
+      const first = Date.now();
       assert.ok(await until(() => !standbysOf(h.holder.pid).length), "premise: the holder never released");
       writeFileSync(join(bin, "released"), "");
       const freed = Date.now();
       assert.ok(await until(() => h.holder.exitCode !== null || h.holder.signalCode), "premise: the holder never left");
       // Looks are due 1, 3 and 7 s after the first; a late release misses them all.
-      const first = statSync(join(bin, "failed")).mtimeMs, left = Date.now() - 500;
+      const left = Date.now() - 500;
       assert.ok([1, 3, 7].some((s) => first + s * 1_000 > freed && first + s * 1_000 < left),
         "premise: no repeated look fell while the released holder stayed");
       await sleep(300);

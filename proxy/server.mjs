@@ -1374,12 +1374,10 @@ export function successorServing(port) {
       }
     }
   } catch { /* no /proc: ask lsof below instead of waiting out the ceiling */ }
-  // MACS HAVE NO /proc, and this is the self-heal's exit condition — without an
-  // answer it returns false forever and the outgoing proxy waits out its whole
-  // 30s ceiling instead of leaving as soon as the successor serves. Two of our
-  // three machines are macs, so the Linux-only path was the exception rather
-  // than the rule. The launcher already reaches for lsof one file over, for
-  // exactly this reason and with that reason written down.
+  // MACS HAVE NO /proc: without an answer here this returns false forever. Two
+  // of our three machines are macs, so the Linux-only path was the exception
+  // rather than the rule. The launcher already reaches for lsof one file over,
+  // for exactly this reason and with that reason written down.
   //
   // Same question, different instrument: is any OTHER pid listening here.
   try {
@@ -1387,10 +1385,8 @@ export function successorServing(port) {
     // answered the same question differently: /proc matches on the port alone
     // (f[1] ends with :hexport, any local address), while this one pinned the
     // loopback literal. So on a mac — the only platform that reaches this
-    // branch, and two of our three machines — a proxy bound anywhere else
-    // matched nothing, successorServing() returned false forever, and the
-    // outgoing proxy waited out its whole 30s ceiling on every handover
-    // instead of leaving as soon as its successor served.
+    // branch, and two of our three machines, a proxy bound anywhere else
+    // matched nothing and successorServing() returned false forever.
     //
     // Matching /proc, rather than teaching /proc the address: a wildcard
     // listener (0.0.0.0) serves loopback traffic but does NOT match an
