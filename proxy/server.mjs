@@ -866,8 +866,6 @@ delete process.env.LISTEN_PID;
 // stopping its child re-opens the race silently. A flag survives new call sites;
 // an ordering does not.
 let releasingPort = false;
-// A healed holder has our socket and puts its own proxy on it.
-let socketPassedOn = false;
 
 function inheritedFd() {
   if (!(HANDED_DOWN.fds >= 1)) return null;
@@ -1586,7 +1584,8 @@ function exitWithParent(getActive) {
                  CACHE_FIX_HELD_PORT: undefined, CACHE_FIX_HELD_BY: undefined,
                  ...(adopt && { CACHE_FIX_HOLDER_HANDOVER: "1", LISTEN_FDS: "1" }) },
         }).unref();
-        socketPassedOn = adopt;
+        // The new holder puts its own proxy on it, so a stop asks for none.
+        if (adopt) a.inheritedSocket = false;
         // One successor: each further tick would start another holder.
         clearInterval(healTick);
         process.stderr.write(`[cache-fix] holder died; started a new one on ${advertised}\n`);
@@ -1740,7 +1739,7 @@ if (invokedAsScript) {
     // next child on the descriptor it never let go of.
     const heldByLiveHolder = !!process.env.CACHE_FIX_HELD_BY
       && process.env.CACHE_FIX_HELD_BY === String(process.ppid);
-    const askForSuccessor = active.inheritedSocket && !releasing && !heldByLiveHolder && !socketPassedOn;
+    const askForSuccessor = active.inheritedSocket && !releasing && !heldByLiveHolder;
     // WHETHER ONE ACTUALLY STARTED, which is not the same question as whether we
     // wanted one. The announcement below used to be keyed on the WANT, so a
     // spawn that threw still printed "(handed off)" — and the holder reads that
