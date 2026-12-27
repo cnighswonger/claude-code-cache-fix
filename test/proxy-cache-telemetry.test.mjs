@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, utimesSync, readdirSync } from "node:fs";
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync, utimesSync, readdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import ext, { sessionFilename } from "../proxy/extensions/cache-telemetry.mjs";
@@ -32,7 +32,7 @@ function setupTmpHome() {
   };
 }
 
-async function driveResponse({ requestHeaders = {}, responseHeaders = QUOTA_HEADERS, headers, cacheRead = 0, cacheCreation = 100, env = {} } = {}) {
+async function driveResponse({ requestHeaders = {}, responseHeaders = QUOTA_HEADERS, headers, cacheRead = 0, cacheCreation = 100, env = {}, requestedModel, servedModel } = {}) {
   // Back-compat for tests written before the request/response split: if a
   // single `headers` is passed, treat it as carrying both quota (response
   // shape) and session-id (request shape) — emulating the previous
@@ -41,7 +41,7 @@ async function driveResponse({ requestHeaders = {}, responseHeaders = QUOTA_HEAD
   const resH = headers ? { ...QUOTA_HEADERS, ...headers } : { ...responseHeaders };
 
   const meta = {};
-  const telemetry = {};
+  const telemetry = { requestedModel };
   const oldEnv = {};
   for (const k of Object.keys(env)) {
     oldEnv[k] = process.env[k];
@@ -51,7 +51,7 @@ async function driveResponse({ requestHeaders = {}, responseHeaders = QUOTA_HEAD
     await ext.onRequest({ headers: reqH, meta });
     await ext.onResponseStart({ headers: resH, meta });
     await ext.onStreamEvent({
-      event: { type: "message_start", message: { usage: { cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheCreation, input_tokens: 5 } } },
+      event: { type: "message_start", message: { model: servedModel, usage: { cache_read_input_tokens: cacheRead, cache_creation_input_tokens: cacheCreation, input_tokens: 5 } } },
       telemetry,
       meta,
     });
@@ -553,6 +553,33 @@ test("11j. one response sweeps a bounded slice; later responses finish the pass 
     env.cleanup();
   }
 });
+
+for (const [how, remove] of [
+  ["deleted by hand", unlinkSync],
+  ["expired by the TTL", (p) => setOldMtime(p, 10)],
+]) {
+  test(`11k. a session file ${how} takes its latched divergence with it at the next sweep`, async (t) => {
+    const env = setupTmpHome();
+    try {
+      const file = join(env.home, ".claude", "quota-status", "sessions", "latched.json");
+      const turn = (sid, servedModel) =>
+        driveResponse({ headers: { "x-claude-code-session-id": sid }, requestedModel: "claude-opus-4-7", servedModel });
+
+      const first = await turn("latched", "claude-haiku-4-5"); // cross-family: latches at once
+      assert.equal(first._modelDivergence.model_divergence_sticky, true);
+
+      remove(file);
+      const afterThrottle = Date.now() + 61_000;
+      t.mock.method(Date, "now", () => afterThrottle);
+      await turn("other");
+
+      const next = await turn("latched", "claude-opus-4-7");
+      assert.equal(next._modelDivergence, undefined, "the sweep must have dropped the latched entry");
+    } finally {
+      env.cleanup();
+    }
+  });
+}
 
 // --- Integration test for served-model divergence spread (issue #223) ---
 

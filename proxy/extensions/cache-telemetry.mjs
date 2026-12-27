@@ -6,6 +6,7 @@ import {
   mkdirSync,
   opendirSync,
   statSync,
+  existsSync,
 } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
@@ -30,7 +31,7 @@ const DEFAULT_TTL_DAYS = 7;
 // --- Module-scope state ---
 let legacyCleanupDone = false;
 let lastSweepMs = 0;
-let sweepDir = null; // the pass in progress, continued by later responses
+let sweepPass = null; // the pass in progress, continued by later responses
 
 // Per-pair model-divergence state for issue #223 / directive
 // proxy-statusline-served-model-divergence. Key: `${sessionFilename}|${requestedModel}`.
@@ -241,53 +242,49 @@ function cleanupLegacyOnce() {
   } catch {}
 }
 
-function closeSweep() {
+// One pass: unlink the expired files, then evict the divergence-map entries
+// whose session file is gone, whoever removed it. Yields after each item so the
+// caller can bound the work of one call: a whole pass in one call holds the
+// event loop for seconds once there are a few hundred thousand files.
+function* sweepPassOver(sessionsDir, ttlDays) {
+  const cutoffMs = Date.now() - ttlDays * 86_400_000;
+  const dir = opendirSync(sessionsDir);
   try {
-    sweepDir?.closeSync();
-  } catch {}
-  sweepDir = null;
+    let entry;
+    while ((entry = dir.readSync())) {
+      const p = join(sessionsDir, entry.name);
+      try {
+        if (statSync(p).mtimeMs < cutoffMs) unlinkSync(p);
+      } catch {}
+      yield;
+    }
+  } finally {
+    dir.closeSync();
+  }
+  // Keys are `${sessionFilename}|${requestedModel}`.
+  for (const key of divergenceState.keys()) {
+    const session = key.slice(0, key.indexOf("|"));
+    if (!existsSync(join(sessionsDir, `${session}.json`))) divergenceState.delete(key);
+    yield;
+  }
 }
 
-// One call looks at no more than SWEEP_SLICE_ENTRIES files and leaves the
-// directory open for the next one: a walk of the whole directory holds the
-// event loop for seconds once it has a few hundred thousand entries.
 function sweepStaleSessions(ttlDays) {
   const now = Date.now();
-  const sweptSessions = new Set();
+  if (!sweepPass) {
+    if (now - lastSweepMs < SWEEP_THROTTLE_MS) return;
+    lastSweepMs = now;
+    sweepPass = sweepPassOver(paths().sessionsDir, ttlDays);
+  }
   try {
-    if (!sweepDir) {
-      if (now - lastSweepMs < SWEEP_THROTTLE_MS) return;
-      lastSweepMs = now;
-      sweepDir = opendirSync(paths().sessionsDir);
-    }
-    const cutoffMs = now - ttlDays * 86_400_000;
     for (let i = 0; i < SWEEP_SLICE_ENTRIES; i++) {
-      const entry = sweepDir.readSync();
-      if (!entry) {
-        closeSweep();
+      if (sweepPass.next().done) {
+        sweepPass = null;
         break;
       }
-      // The open handle's directory: CLAUDE_CONFIG_DIR may have changed since.
-      const p = join(sweepDir.path, entry.name);
-      try {
-        if (statSync(p).mtimeMs < cutoffMs) {
-          unlinkSync(p);
-          if (entry.name.endsWith(".json")) sweptSessions.add(entry.name.slice(0, -".json".length));
-        }
-      } catch {}
     }
   } catch {
-    closeSweep();
-  }
-
-  // Evict divergence-map entries whose session file got swept. Keys are
-  // `${sessionFilename}|${requestedModel}`; the session segment is the prefix
-  // before the first `|`.
-  if (sweptSessions.size === 0) return;
-  for (const key of divergenceState.keys()) {
-    if (sweptSessions.has(key.slice(0, key.indexOf("|")))) {
-      divergenceState.delete(key);
-    }
+    sweepPass = null;
   }
 }
 
@@ -464,7 +461,8 @@ export default {
   __resetForTests() {
     legacyCleanupDone = false;
     lastSweepMs = 0;
-    closeSweep();
+    sweepPass?.return();
+    sweepPass = null;
     divergenceState.clear();
   },
 };
