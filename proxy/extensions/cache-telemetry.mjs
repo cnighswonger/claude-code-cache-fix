@@ -4,7 +4,7 @@ import {
   renameSync,
   unlinkSync,
   mkdirSync,
-  readdirSync,
+  opendirSync,
   statSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -24,11 +24,13 @@ function paths() {
 
 const SAFE_NAME_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const SWEEP_THROTTLE_MS = 60_000;
+const SWEEP_SLICE_ENTRIES = 500;
 const DEFAULT_TTL_DAYS = 7;
 
 // --- Module-scope state ---
 let legacyCleanupDone = false;
 let lastSweepMs = 0;
+let sweepDir = null; // the pass in progress, continued by later responses
 
 // Per-pair model-divergence state for issue #223 / directive
 // proxy-statusline-served-model-divergence. Key: `${sessionFilename}|${requestedModel}`.
@@ -239,42 +241,51 @@ function cleanupLegacyOnce() {
   } catch {}
 }
 
+function closeSweep() {
+  try {
+    sweepDir?.closeSync();
+  } catch {}
+  sweepDir = null;
+}
+
+// One call looks at no more than SWEEP_SLICE_ENTRIES files and leaves the
+// directory open for the next one: a walk of the whole directory holds the
+// event loop for seconds once it has a few hundred thousand entries.
 function sweepStaleSessions(ttlDays) {
   const now = Date.now();
-  if (now - lastSweepMs < SWEEP_THROTTLE_MS) return;
-  lastSweepMs = now;
-
-  const cutoffMs = now - ttlDays * 86_400_000;
-  const { sessionsDir } = paths();
-  let entries;
+  const sweptSessions = new Set();
   try {
-    entries = readdirSync(sessionsDir);
-  } catch {
-    return;
-  }
-  const survivingSessionFiles = new Set();
-  for (const name of entries) {
-    const p = join(sessionsDir, name);
-    try {
-      const st = statSync(p);
-      if (st.mtimeMs < cutoffMs) {
-        try {
-          unlinkSync(p);
-        } catch {}
-      } else if (name.endsWith(".json")) {
-        survivingSessionFiles.add(name.slice(0, -".json".length));
+    if (!sweepDir) {
+      if (now - lastSweepMs < SWEEP_THROTTLE_MS) return;
+      lastSweepMs = now;
+      sweepDir = opendirSync(paths().sessionsDir);
+    }
+    const cutoffMs = now - ttlDays * 86_400_000;
+    for (let i = 0; i < SWEEP_SLICE_ENTRIES; i++) {
+      const entry = sweepDir.readSync();
+      if (!entry) {
+        closeSweep();
+        break;
       }
-    } catch {}
+      // The open handle's directory: CLAUDE_CONFIG_DIR may have changed since.
+      const p = join(sweepDir.path, entry.name);
+      try {
+        if (statSync(p).mtimeMs < cutoffMs) {
+          unlinkSync(p);
+          if (entry.name.endsWith(".json")) sweptSessions.add(entry.name.slice(0, -".json".length));
+        }
+      } catch {}
+    }
+  } catch {
+    closeSweep();
   }
 
-  // Evict divergence-map entries whose session file got swept (or never
-  // existed). Keys are `${sessionFilename}|${requestedModel}`; the session
-  // segment is the prefix before the first `|`.
+  // Evict divergence-map entries whose session file got swept. Keys are
+  // `${sessionFilename}|${requestedModel}`; the session segment is the prefix
+  // before the first `|`.
+  if (sweptSessions.size === 0) return;
   for (const key of divergenceState.keys()) {
-    const sep = key.indexOf("|");
-    if (sep < 0) continue;
-    const sessionPart = key.slice(0, sep);
-    if (!survivingSessionFiles.has(sessionPart)) {
+    if (sweptSessions.has(key.slice(0, key.indexOf("|")))) {
       divergenceState.delete(key);
     }
   }
@@ -453,6 +464,7 @@ export default {
   __resetForTests() {
     legacyCleanupDone = false;
     lastSweepMs = 0;
+    closeSweep();
     divergenceState.clear();
   },
 };

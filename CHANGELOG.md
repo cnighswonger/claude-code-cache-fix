@@ -8,6 +8,8 @@
 
 ### Fixed
 
+- **The stale per-session sweep no longer stalls the proxy on a large `quota-status/sessions/` directory.** It walked the whole directory synchronously inside one response's handler, so with a few hundred thousand files every other connection, `CONNECT` and `/health` included, waited seconds for it, about once a minute. It now looks at no more than 500 files per response and picks up where it left off on the next one, so an expired file can outlive its TTL by as long as the rest of the pass takes.
+
 - **A refused fd-3 handover no longer makes the proxy claim it handed the socket on.** `inheritedSocket` was computed from "handover was attempted", not "handover succeeded", so a proxy that was refused fd 3 and fell back to binding its own port still advertised an inherited socket. On `SIGTERM` it then spawned a successor pointed at the same unservable descriptor and exited `75` — telling the supervisor a successor holds the socket — while the port it actually served was released with nobody on it. Exits `0` now, spawns nothing, and leaves no orphan.
 
 - **A dead log reader no longer kills the supervisor or the relay.** The proxy gained an EPIPE swallower after a measured 27-minute outage; the launcher's holder and the gap relay share the same pipe and never got one, so the same killed reader took down the process whose whole job is to put the proxy back. Both now install stream `'error'` listeners, as does the proxy in reverse mode, where its own guard had been attached only when forward mode was active. The interactive wrapper deliberately keeps the old behaviour — a foreground producer whose consumer dies should end.

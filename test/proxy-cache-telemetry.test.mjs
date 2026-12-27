@@ -530,6 +530,30 @@ test("10. CACHE_FIX_QUOTA_STATUS_TTL_DAYS=0 expires every per-session file", asy
   }
 });
 
+test("11j. one response sweeps a bounded slice; later responses finish the pass inside the throttle window", async () => {
+  const env = setupTmpHome();
+  try {
+    const sessionsDir = join(env.home, ".claude", "quota-status", "sessions");
+    mkdirSync(sessionsDir, { recursive: true });
+    for (let i = 0; i < 1200; i++) {
+      const p = join(sessionsDir, `stale-${i}.json`);
+      writeFileSync(p, "{}");
+      setOldMtime(p, 10);
+    }
+    const left = () => readdirSync(sessionsDir).filter((n) => n.startsWith("stale-")).length;
+    const drive = () => driveResponse({ headers: { "x-claude-code-session-id": "drive" } });
+
+    await drive();
+    assert.ok(left() > 0, "one response must not walk the whole directory");
+    assert.ok(left() < 1200, "one response must sweep its slice");
+
+    for (let i = 0; i < 10 && left() > 0; i++) await drive();
+    assert.equal(left(), 0, "later responses must finish the open pass");
+  } finally {
+    env.cleanup();
+  }
+});
+
 // --- Integration test for served-model divergence spread (issue #223) ---
 
 test("12. divergence: requested ≠ served on message_start → per-session JSON carries _modelDivergence spread", async () => {
